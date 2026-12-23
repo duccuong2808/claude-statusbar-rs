@@ -47,7 +47,7 @@ transcript, and never runs git while drawing.
 - **Quota stays fresh across windows.** Claude Code updates a session's 5h/7d numbers only when
   that session calls the API. `csr` shares the freshest reading between all open windows through
   a small cache file, so an idle window does not show stale quota.
-- **Tested on macOS and Linux.** It has 94 unit and integration tests, including a
+- **Tested on macOS and Linux.** It has 98 unit and integration tests, including a
   byte-for-byte golden test against the Python original. The cache directory is RAM-backed on
   Linux (`$XDG_RUNTIME_DIR` or `/dev/shm`), so periodic writes never reach the SSD.
 
@@ -89,8 +89,8 @@ Read these before choosing `csr`.
   with no smoothing. The prompt-cache countdown shows whole minutes (`❄ 4m`, `❄ <1m`), not
   `4m23s`. The shared quota file assumes a single account. Context and cache come only from
   Claude Code's stdin fields; there is no transcript fallback when a field is missing.
-- **Small project.** It has one maintainer and no versioned releases yet. The benchmarks below
-  come from one machine.
+- **Small project.** It has one maintainer. The benchmarks below come from one machine and
+  version 0.1.0.
 
 ## Benchmarks
 
@@ -290,7 +290,7 @@ Using the same file with the Python tool:
 ## How it works
 
 - **stdin.** `rate_limits`, `model`, `effort.level`, `context_window`, `prompt_cache`
-  (`expires_at`, `hit_ratio`, `misses`, `requests`, `last_miss_cause`), `cost`, `workspace` and `cwd`.
+  (`expires_at`, `ttl`, `hit_ratio`, `misses`, `requests`, `last_miss_cause`), `cost`, `workspace` and `cwd`.
 - **git, read directly.** `.git/HEAD` for the branch, `.git/worktrees/*/gitdir` for live
   worktrees, `.git/config` for the origin URL used in the hyperlinks.
 - **Git cache: `<cache dir>/git/<hash>.json`.** Holds dirty, ahead and behind, filled by a
@@ -302,7 +302,14 @@ Using the same file with the Python tool:
   - Lock and in-flight markers keep at most one git run per repo.
   - A hung git is killed together with its process group after 5 s.
 - **Shared quota: `<cache dir>/rate_latest.json`.** The freshest 5h/7d reading seen by any
-  window. The later reset wins; with the same reset, the higher percentage wins.
+  window. The later reset wins; with the same reset, the higher percentage wins,
+  unless a later API response reports at least 3 points less (a plan change, say). `csr` dates a
+  response by `prompt_cache.expires_at` minus `ttl`, so idle windows cannot bring the old number
+  back.
+- **Narrow terminals.** Lines stay 4 columns short of `COLUMNS`, as Claude Code's docs advise.
+  When line 1 does not fit, it drops the cache stats, cache countdown, cost, effort and projections
+  in that order, then halves the quota bars, removes them, and removes the context bar. The
+  percentages, countdowns and model name go last.
 - **`<cache dir>`.** On Linux, `$XDG_RUNTIME_DIR/csr`, else `/dev/shm/csr-<uid>` (mode 0700,
   in RAM). On macOS, or when neither is usable, `$HOME/.cache/csr`. Everything in it is rebuilt
   within one refresh after a reboot.

@@ -34,7 +34,7 @@ fn no_stdin_and_bad_json_print_the_python_warning() {
     let want = "⚠ Run inside Claude Code statusLine for rate-limit data | unknown\n";
     assert_eq!(run("", None), want);
     assert_eq!(run("{not json", None), want);
-    assert_eq!(run("", Some("20")), "⚠ Run inside Claude…\n");
+    assert_eq!(run("", Some("24")), "⚠ Run inside Claude…\n"); // 24 less the margin of 4
 }
 
 #[test]

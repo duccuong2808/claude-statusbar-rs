@@ -9,9 +9,9 @@ use crate::format::{
 };
 use crate::gitcache::dirty_with_async_refresh;
 use crate::identity::{resolve_identity, Identity};
-use crate::line1::{render_line1, CacheStats, Line1Input};
+use crate::line1::{render_line1, Bars, CacheStats, Line1Input};
 use crate::line2::{render_line2, Line2Input};
-use crate::payload::{Payload, Window};
+use crate::payload::{Payload, PromptCache, Window};
 use crate::quota::{reconcile, Reading};
 use crate::width::{clip_lines, visible_width};
 
@@ -39,6 +39,7 @@ pub fn theme_preview(cfg: &Config) -> String {
                 requests: 30,
                 causes: &[],
             }),
+            bars: Bars::FULL,
         },
     );
     let info = Identity {
@@ -121,12 +122,13 @@ impl Quota {
 
 /// A stdin window as a shareable reading (needs a reset time; a window without one is still
 /// displayed verbatim through [`Quota::new`], it just never enters the shared store).
-fn reading(w: Option<&Window>, now: f64) -> Option<Reading> {
+fn reading(w: Option<&Window>, observed_at: f64) -> Option<Reading> {
     let w = w.filter(|w| w.is_present())?;
     Some(Reading {
         used_pct: w.pct(),
         resets_at: w.reset_time()?,
-        observed_at: now,
+        observed_at,
+        lowered_at: None,
     })
 }
 
@@ -134,11 +136,18 @@ fn reading(w: Option<&Window>, now: f64) -> Option<Reading> {
 fn quotas(p: &Payload, env: &Env) -> (Quota, Quota) {
     let in5 = p.rate_limits.as_ref().and_then(|r| r.five_hour.as_ref());
     let in7 = p.rate_limits.as_ref().and_then(|r| r.seven_day.as_ref());
+    let responded_at = p
+        .prompt_cache
+        .as_ref()
+        .and_then(PromptCache::responded_at)
+        .filter(|t| *t <= env.now);
+    let observed_at = responded_at.unwrap_or(env.now);
     let (m5, m7) = reconcile(
         &env.cache_dir,
         env.now,
-        reading(in5, env.now),
-        reading(in7, env.now),
+        responded_at,
+        reading(in5, observed_at),
+        reading(in7, observed_at),
     );
     (Quota::new(m5, in5), Quota::new(m7, in7))
 }
@@ -208,7 +217,7 @@ fn effort_text(p: &Payload, cfg: &Config) -> String {
         .to_string()
 }
 
-/// Line 1's optional segments; an empty string means "not shown".
+/// The parts of line 1 that give way on a narrow terminal; an empty string means "not shown".
 struct Optional<'p> {
     cost: String,
     cache: String,
@@ -216,10 +225,12 @@ struct Optional<'p> {
     effort: String,
     proj5: String,
     proj7: String,
+    bars: Bars,
 }
 
 impl Optional<'_> {
-    /// narrow_layout "drop": shed one segment, least important first. False when none is left.
+    /// narrow_layout "drop": shed one segment, least important first, then shrink the bars, so
+    /// the model and context stay visible. False when nothing is left to give.
     fn shed(&mut self) -> bool {
         if self.cache_stats.is_some() {
             self.cache_stats = None;
@@ -232,6 +243,8 @@ impl Optional<'_> {
         } else if !(self.proj5.is_empty() && self.proj7.is_empty()) {
             self.proj5.clear();
             self.proj7.clear();
+        } else if let Some(bars) = self.bars.narrower() {
+            self.bars = bars;
         } else {
             return false;
         }
@@ -290,6 +303,7 @@ fn first_line(p: &Payload, cfg: &Config, env: &Env) -> String {
         effort: effort_text(p, cfg),
         proj5: projection(FIVE_HOUR_S, MIN_ELAPSED_5H, q5),
         proj7: projection(SEVEN_DAY_S, MIN_ELAPSED_7D, q7),
+        bars: Bars::FULL,
     };
 
     let line = |o: &Optional| {
@@ -309,6 +323,7 @@ fn first_line(p: &Payload, cfg: &Config, env: &Env) -> String {
                 cost_text: &o.cost,
                 cache_text: &o.cache,
                 cache_stats: o.cache_stats,
+                bars: o.bars,
             },
         )
     };
@@ -428,6 +443,34 @@ mod tests {
         let clipped = strip_ansi(&render(&p, &cfg, &env(Some(20))));
         assert_eq!(crate::width::visible_width(&clipped), 20);
         assert!(clipped.ends_with('…'));
+    }
+
+    #[test]
+    fn narrow_terminals_shrink_the_bars_and_keep_the_model_and_context() {
+        let p: crate::payload::Payload =
+            serde_json::from_str(include_str!("../tests/fixtures/stdin-orbit.json")).unwrap();
+        let cfg = crate::config::Config {
+            show_project_branch: false,
+            ..Default::default()
+        };
+        let home = tempfile::tempdir().unwrap();
+        let at = |columns| {
+            let env = Env {
+                now: 1793060340.0479221, // golden-orbit.now as f64
+                cache_dir: home.path().to_path_buf(),
+                columns: Some(columns),
+            };
+            strip_ansi(&render(&p, &cfg, &env))
+        };
+        assert_eq!(
+            at(70),
+            "5h ■■■■■■  1% ⏰4h40m │ 7d ■■■■■■ 16% ⏰2d19h │ Fable 5.1 ■■■■■■ 8%"
+        );
+        assert_eq!(
+            at(56),
+            "5h  1% ⏰4h40m │ 7d 16% ⏰2d19h │ Fable 5.1 ■■■■■■ 8%"
+        );
+        assert_eq!(at(50), "5h  1% ⏰4h40m │ 7d 16% ⏰2d19h │ Fable 5.1 8%");
     }
 
     #[test]

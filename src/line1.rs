@@ -16,6 +16,29 @@ pub struct CacheStats<'a> {
     pub causes: &'a [String],
 }
 
+/// Bar widths in cells; 0 leaves the bar out. Shrunk when the terminal is narrow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bars {
+    /// Each quota window's bar.
+    pub quota: usize,
+    pub ctx: usize,
+}
+
+impl Bars {
+    pub const FULL: Bars = Bars { quota: 12, ctx: 6 };
+
+    /// The next narrower layout: half-width quota bars, none, then no context bar either.
+    /// `None` when there is no bar left.
+    pub fn narrower(self) -> Option<Bars> {
+        match self {
+            Bars { quota: 7.., .. } => Some(Bars { quota: 6, ..self }),
+            Bars { quota: 1.., .. } => Some(Bars { quota: 0, ..self }),
+            Bars { ctx: 1.., .. } => Some(Bars { ctx: 0, ..self }),
+            _ => None,
+        }
+    }
+}
+
 /// Everything line 1 shows, already formatted by [`crate::render`].
 #[derive(Debug, Clone, Copy)]
 pub struct Line1Input<'a> {
@@ -34,6 +57,7 @@ pub struct Line1Input<'a> {
     pub cache_text: &'a str,
     /// Shown only with the cache countdown; `None` → not shown.
     pub cache_stats: Option<CacheStats<'a>>,
+    pub bars: Bars,
 }
 
 /// Gradient bar: each filled cell's hue is fixed by position (ok→warn over the first half,
@@ -84,10 +108,20 @@ fn pct_text(t: &Theme, p: Option<f64>, rgb: Option<Rgb>) -> String {
     }
 }
 
-/// One quota window segment: label, 12-cell bar, percent, ⏰reset(+emoji), optional projection chip.
+/// ` ■■■`: a bar with its leading space, or nothing at width 0.
+fn spaced_bar(cfg: &Config, p: Option<f64>, width: usize) -> String {
+    if width == 0 {
+        String::new()
+    } else {
+        format!(" {}", bar(cfg, p, width))
+    }
+}
+
+/// One quota window segment: label, bar, percent, ⏰reset(+emoji), optional projection chip.
 pub fn window(
     cfg: &Config,
     label: &str,
+    bar_width: usize,
     p: Option<f64>,
     chip: &str,
     reset: &str,
@@ -97,8 +131,8 @@ pub fn window(
     let rgb = window_severity_rgb(t, p, chip, cfg.warning, cfg.critical);
     let reset = if reset.is_empty() { "--" } else { reset };
     let mut out = format!(
-        "{mute}{label}{RESET} {} {} {edge}⏰{mute}{reset}{emoji}{RESET}",
-        bar(cfg, p, 12),
+        "{mute}{label}{RESET}{} {} {edge}⏰{mute}{reset}{emoji}{RESET}",
+        spaced_bar(cfg, p, bar_width),
         pct_text(t, p, rgb),
         mute = fg(t.mute),
         edge = fg(t.edge),
@@ -175,6 +209,7 @@ pub fn render_line1(cfg: &Config, inp: &Line1Input) -> String {
     parts.push(window(
         cfg,
         "5h",
+        inp.bars.quota,
         inp.msgs_pct,
         inp.projection_5h,
         inp.reset_5h,
@@ -184,6 +219,7 @@ pub fn render_line1(cfg: &Config, inp: &Line1Input) -> String {
         parts.push(window(
             cfg,
             "7d",
+            inp.bars.quota,
             inp.weekly_pct,
             inp.projection_7d,
             inp.reset_7d,
@@ -202,8 +238,8 @@ pub fn render_line1(cfg: &Config, inp: &Line1Input) -> String {
     };
     let ctx = match inp.ctx_pct {
         Some(c) => format!(
-            " {} {}{}%{RESET}",
-            bar(cfg, Some(c), 6),
+            "{} {}{}%{RESET}",
+            spaced_bar(cfg, Some(c), inp.bars.ctx),
             fg(severity(t, c, 70.0, 85.0)),
             round_even(c)
         ),
@@ -264,14 +300,14 @@ mod tests {
     #[test]
     fn five_hour_window_matches_golden() {
         let c = cfg();
-        let got = window(&c, "5h", Some(1.0), "→12%", "4h40m", "");
+        let got = window(&c, "5h", 12, Some(1.0), "→12%", "4h40m", "");
         let want = format!(
             "{MUTE}5h\x1b[0m {} \x1b[38;2;78;200;91m\x1b[1m 1%\x1b[0m {EDGE}⏰{MUTE}4h40m\x1b[0m {MUTE}→12%\x1b[0m",
             bar(&c, Some(1.0), 12)
         );
         assert_eq!(got, want);
         // no reset time → "--", no chip → nothing after
-        let got = window(&c, "7d", None, "", "", "");
+        let got = window(&c, "7d", 12, None, "", "", "");
         assert_eq!(
             got,
             format!(
@@ -304,6 +340,7 @@ mod tests {
             cost_text: "",
             cache_text: "49m",
             cache_stats: None,
+            bars: Bars::FULL,
         };
         assert_eq!(render_line1(&c, &inp), first);
     }
@@ -335,6 +372,7 @@ mod tests {
             cost_text: "1.53",
             cache_text: "COLD",
             cache_stats: None,
+            bars: Bars::FULL,
         };
         let out = render_line1(&c, &inp);
         assert!(out.contains("\x1b[38;2;200;134;171mOpus 5.5 (1M context)\x1b[0m"));
@@ -360,6 +398,7 @@ mod tests {
             cost_text: "",
             cache_text: "",
             cache_stats: None,
+            bars: Bars::FULL,
         };
         let out = render_line1(&c, &inp);
         assert!(
@@ -388,6 +427,7 @@ mod tests {
             cost_text: "",
             cache_text: "",
             cache_stats: None,
+            bars: Bars::FULL,
         };
         let out = render_line1(&c, &inp);
         assert!(
@@ -472,6 +512,7 @@ mod tests {
                 requests: 40,
                 causes: &[],
             }),
+            bars: Bars::FULL,
         };
         let out = render_line1(&c, &inp);
         assert!(
