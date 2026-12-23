@@ -112,6 +112,19 @@ pub fn format_lines(added: i64, removed: i64) -> String {
     parts.join(" ")
 }
 
+/// Token count in at most four cells: `<1k`, `80k`, `1.2M`; empty for zero.
+pub fn format_tokens(n: f64) -> String {
+    if !n.is_finite() || n < 1.0 {
+        String::new()
+    } else if n < 1000.0 {
+        "<1k".to_string()
+    } else if n < 999_500.0 {
+        format!("{:.0}k", n / 1000.0)
+    } else {
+        format!("{:.1}M", n / 1_000_000.0)
+    }
+}
+
 /// activity.format_duration_short: `45s`, `12m`, `1h05m`, "" for 0.
 pub fn format_duration_short(ms: i64) -> String {
     let s = ms / 1000;
@@ -234,6 +247,22 @@ mod tests {
         Reset5h {
             text: text.to_string(),
             minutes,
+        }
+    }
+
+    #[test]
+    fn token_counts() {
+        let cases = [
+            (0.0, ""),
+            (f64::NAN, ""),
+            (400.0, "<1k"),
+            (80_000.0, "80k"),
+            (999_499.0, "999k"),
+            (999_500.0, "1.0M"),
+            (1_240_000.0, "1.2M"),
+        ];
+        for (n, want) in cases {
+            assert_eq!(format_tokens(n), want, "{n}");
         }
     }
 

@@ -52,9 +52,13 @@ pub struct Line1Input<'a> {
     pub model: &'a str,
     /// Reasoning effort level (`xhigh`); empty → not shown.
     pub effort: &'a str,
+    /// Fast mode is on: `↯` after the model name.
+    pub fast: bool,
     pub ctx_pct: Option<f64>,
     pub cost_text: &'a str,
     pub cache_text: &'a str,
+    /// What letting the cache go cold costs (`80k`), shown with the countdown; empty → not shown.
+    pub recache_text: &'a str,
     /// Shown only with the cache countdown; `None` → not shown.
     pub cache_stats: Option<CacheStats<'a>>,
     pub bars: Bars,
@@ -236,6 +240,11 @@ pub fn render_line1(cfg: &Config, inp: &Line1Input) -> String {
     } else {
         format!(" {mute}{}{RESET}", inp.effort)
     };
+    let fast = if inp.fast {
+        format!(" {}↯{RESET}", fg(t.s_warn))
+    } else {
+        String::new()
+    };
     let ctx = match inp.ctx_pct {
         Some(c) => format!(
             "{} {}{}%{RESET}",
@@ -245,18 +254,23 @@ pub fn render_line1(cfg: &Config, inp: &Line1Input) -> String {
         ),
         None => String::new(),
     };
-    parts.push(format!("{accent}{}{RESET}{effort}{ctx}", inp.model));
+    parts.push(format!("{accent}{}{RESET}{fast}{effort}{ctx}", inp.model));
 
     if !inp.cost_text.is_empty() {
         parts.push(format!("{mute}$ {ink}{}{RESET}", inp.cost_text));
     }
     if !inp.cache_text.is_empty() {
+        let recache = if inp.recache_text.is_empty() {
+            String::new()
+        } else {
+            format!(" {mute}({}){RESET}", inp.recache_text)
+        };
         let stats = inp
             .cache_stats
             .map(|s| cache_stats_text(t, s))
             .unwrap_or_default();
         parts.push(format!(
-            "{}❄ {}{RESET}{stats}",
+            "{}❄ {}{RESET}{recache}{stats}",
             fg(cache_color(t, inp.cache_text)),
             inp.cache_text
         ));
@@ -336,6 +350,8 @@ mod tests {
             projection_7d: "→32%",
             model: "Fable 5.1",
             effort: "",
+            fast: false,
+            recache_text: "",
             ctx_pct: Some(8.0),
             cost_text: "",
             cache_text: "49m",
@@ -368,6 +384,8 @@ mod tests {
             projection_7d: "",
             model: "Opus 5.5 (1M context)",
             effort: "",
+            fast: false,
+            recache_text: "",
             ctx_pct: None,
             cost_text: "1.53",
             cache_text: "COLD",
@@ -394,6 +412,8 @@ mod tests {
             projection_7d: "",
             model: "Opus (beta)",
             effort: "",
+            fast: false,
+            recache_text: "",
             ctx_pct: Some(10.0),
             cost_text: "",
             cache_text: "",
@@ -423,6 +443,8 @@ mod tests {
             projection_7d: "",
             model: "Fable 5.1",
             effort: "xhigh",
+            fast: false,
+            recache_text: "",
             ctx_pct: Some(8.0),
             cost_text: "",
             cache_text: "",
@@ -503,6 +525,8 @@ mod tests {
             projection_7d: "",
             model: "Fable 5.1",
             effort: "",
+            fast: false,
+            recache_text: "",
             ctx_pct: None,
             cost_text: "",
             cache_text: "COLD",

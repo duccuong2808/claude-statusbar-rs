@@ -35,6 +35,8 @@ pub struct Payload {
     #[serde(default, deserialize_with = "lenient")]
     pub effort: Option<Effort>,
     #[serde(default, deserialize_with = "lenient")]
+    pub fast_mode: bool,
+    #[serde(default, deserialize_with = "lenient")]
     pub cost: Cost,
     #[serde(default, deserialize_with = "lenient")]
     pub context_window: Option<ContextWindow>,
@@ -143,6 +145,10 @@ pub struct PromptCache {
     pub requests: Option<f64>,
     #[serde(default, deserialize_with = "lenient")]
     pub last_miss_cause: Option<MissCause>,
+    /// Tokens the next request has to cache again if the cache expires first; `null` right
+    /// after a compaction.
+    #[serde(default, deserialize_with = "lenient")]
+    pub recache_tokens_if_cold: Option<f64>,
 }
 
 impl PromptCache {
