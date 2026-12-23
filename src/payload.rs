@@ -131,6 +131,9 @@ impl ContextWindow {
 pub struct PromptCache {
     #[serde(default, deserialize_with = "lenient")]
     pub expires_at: Option<f64>,
+    /// Lifetime the last response's cache was written with: `5m` or `1h`.
+    #[serde(default, deserialize_with = "lenient")]
+    pub ttl: Option<String>,
     /// Cache reads over all input tokens, 0–1; `null` until the session has input tokens.
     #[serde(default, deserialize_with = "lenient")]
     pub hit_ratio: Option<f64>,
@@ -140,6 +143,19 @@ pub struct PromptCache {
     pub requests: Option<f64>,
     #[serde(default, deserialize_with = "lenient")]
     pub last_miss_cause: Option<MissCause>,
+}
+
+impl PromptCache {
+    /// When the session's last API response arrived (`expires_at` minus the lifetime), which
+    /// dates the rate limits that came with it. `None` without both fields.
+    pub fn responded_at(&self) -> Option<f64> {
+        let ttl = match self.ttl.as_deref()? {
+            "5m" => 300.0,
+            "1h" => 3600.0,
+            _ => return None,
+        };
+        self.expires_at.map(|e| e - ttl)
+    }
 }
 
 /// Why Claude Code thinks the last miss happened; `null` until the first miss, and again when
@@ -250,6 +266,20 @@ mod tests {
         assert_eq!(p.context_window.as_ref().unwrap().ctx_pct(), Some(0.0));
         let p: Payload = serde_json::from_str("{}").unwrap();
         assert!(p.context_window.is_none());
+    }
+
+    #[test]
+    fn last_response_time_needs_the_expiry_and_a_known_ttl() {
+        let at = |json: &str| {
+            serde_json::from_str::<PromptCache>(json)
+                .unwrap()
+                .responded_at()
+        };
+        assert_eq!(at(r#"{"expires_at":4600,"ttl":"1h"}"#), Some(1000.0));
+        assert_eq!(at(r#"{"expires_at":1300,"ttl":"5m"}"#), Some(1000.0));
+        assert_eq!(at(r#"{"expires_at":1300,"ttl":"2h"}"#), None);
+        assert_eq!(at(r#"{"expires_at":1300}"#), None);
+        assert_eq!(at(r#"{"expires_at":null,"ttl":"5m"}"#), None);
     }
 
     #[test]

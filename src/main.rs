@@ -28,6 +28,10 @@ fn now() -> f64 {
     csr::clock::unix_now()
 }
 
+/// Columns Claude Code's docs say to leave free of `COLUMNS`; a longer line may be cut or wrap.
+const RIGHT_MARGIN: usize = 4;
+
+/// Cells a line may take: the terminal width less [`RIGHT_MARGIN`].
 fn columns(p: &Payload) -> Option<usize> {
     p.cs_env
         .as_ref()
@@ -35,6 +39,7 @@ fn columns(p: &Payload) -> Option<usize> {
         .or_else(|| std::env::var("COLUMNS").ok())
         .and_then(|s| s.trim().parse::<usize>().ok())
         .filter(|c| *c > 0)
+        .map(|c| c.saturating_sub(RIGHT_MARGIN).max(1))
 }
 
 const USAGE: &str = "usage: csr            render the status line from Claude Code's stdin JSON
