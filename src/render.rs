@@ -4,8 +4,9 @@ use std::path::PathBuf;
 
 use crate::config::Config;
 use crate::format::{
-    cache_remaining, countdown_emoji, format_duration_short, format_lines, projection_chip,
-    reset_5h, reset_7d, Reset5h, FIVE_HOUR_S, MIN_ELAPSED_5H, MIN_ELAPSED_7D, SEVEN_DAY_S,
+    cache_remaining, countdown_emoji, format_duration_short, format_lines, format_tokens,
+    projection_chip, reset_5h, reset_7d, Reset5h, FIVE_HOUR_S, MIN_ELAPSED_5H, MIN_ELAPSED_7D,
+    SEVEN_DAY_S,
 };
 use crate::gitcache::dirty_with_async_refresh;
 use crate::identity::{resolve_identity, Identity};
@@ -30,6 +31,8 @@ pub fn theme_preview(cfg: &Config) -> String {
             projection_7d: "→97%",
             model: "Fable 5.1",
             effort: if cfg.show_effort { "high" } else { "" },
+            fast: false,
+            recache_text: if cfg.show_recache { "80k" } else { "" },
             ctx_pct: Some(23.0),
             cost_text: "",
             cache_text: "4m",
@@ -204,6 +207,16 @@ fn cache_stats<'p>(p: &'p Payload, cfg: &Config) -> Option<CacheStats<'p>> {
     })
 }
 
+/// `prompt_cache.recache_tokens_if_cold` when shown; empty when switched off or unknown.
+fn recache_text(p: &Payload, cfg: &Config) -> String {
+    p.prompt_cache
+        .as_ref()
+        .filter(|_| cfg.show_recache)
+        .and_then(|c| c.recache_tokens_if_cold)
+        .map(format_tokens)
+        .unwrap_or_default()
+}
+
 /// `effort.level` when shown; empty when switched off or the model has no effort parameter.
 fn effort_text(p: &Payload, cfg: &Config) -> String {
     if !cfg.show_effort {
@@ -222,6 +235,7 @@ struct Optional<'p> {
     cost: String,
     cache: String,
     cache_stats: Option<CacheStats<'p>>,
+    recache: String,
     effort: String,
     proj5: String,
     proj7: String,
@@ -234,6 +248,8 @@ impl Optional<'_> {
     fn shed(&mut self) -> bool {
         if self.cache_stats.is_some() {
             self.cache_stats = None;
+        } else if !self.recache.is_empty() {
+            self.recache.clear();
         } else if !self.cache.is_empty() {
             self.cache.clear();
         } else if !self.cost.is_empty() {
@@ -300,6 +316,7 @@ fn first_line(p: &Payload, cfg: &Config, env: &Env) -> String {
         },
         cache: cache_text(p, cfg, env),
         cache_stats: cache_stats(p, cfg),
+        recache: recache_text(p, cfg),
         effort: effort_text(p, cfg),
         proj5: projection(FIVE_HOUR_S, MIN_ELAPSED_5H, q5),
         proj7: projection(SEVEN_DAY_S, MIN_ELAPSED_7D, q7),
@@ -319,6 +336,8 @@ fn first_line(p: &Payload, cfg: &Config, env: &Env) -> String {
                 projection_7d: &o.proj7,
                 model: &model,
                 effort: &o.effort,
+                fast: p.fast_mode && cfg.show_fast_mode,
+                recache_text: &o.recache,
                 ctx_pct,
                 cost_text: &o.cost,
                 cache_text: &o.cache,
@@ -419,6 +438,7 @@ mod tests {
         let cfg = crate::config::Config {
             show_project_branch: false,
             show_cost: true,
+            show_recache: false,
             ..Default::default()
         };
         let now: f64 = 1793060340.0479221; // golden-orbit.now as f64
@@ -489,6 +509,7 @@ mod tests {
         };
         let graphite = crate::config::Config {
             show_project_branch: false,
+            show_recache: false,
             ..Default::default()
         };
         assert!(strip_ansi(&render(&p, &graphite, &env(None))).ends_with("│ ❄ 49m"));
@@ -509,6 +530,57 @@ mod tests {
         assert!(first_line(r#"{"cwd":"/nonexistent/x","prompt_cache":{"expires_at":1793063288,"hit_ratio":0.911,"misses":2,"requests":40}}"#).ends_with("│ ❄ 49m 91% ✗2"));
         assert!(first_line(r#"{"cwd":"/nonexistent/x","prompt_cache":{"expires_at":1793063288,"hit_ratio":0.911,"misses":2,"requests":40,"last_miss_cause":{"causes":["system_prompt_changed"],"system_char_delta":120}}}"#).ends_with("│ ❄ 49m 91% ✗2 system"));
         assert!(first_line(r#"{"cwd":"/nonexistent/x","prompt_cache":{"expires_at":1793063288,"hit_ratio":null,"misses":0}}"#).ends_with("│ ❄ 49m"));
+    }
+
+    #[test]
+    fn recache_cost_and_fast_mode_follow_the_payload_and_the_switches() {
+        let home = tempfile::tempdir().unwrap();
+        let line = |cfg: &Config, columns, extra: &str| {
+            let p: Payload = serde_json::from_str(&format!(
+                r#"{{"cwd":"/nonexistent/x","model":{{"display_name":"Opus 5.6"}},"effort":{{"level":"max"}}{extra}}}"#
+            ))
+            .unwrap();
+            let env = Env {
+                now: 1000.0,
+                cache_dir: home.path().to_path_buf(),
+                columns,
+            };
+            strip_ansi(&render(&p, cfg, &env))
+        };
+        let on = Config {
+            show_project_branch: false,
+            show_cache_stats: Some(true),
+            ..Default::default()
+        };
+        let off = Config {
+            show_recache: false,
+            show_fast_mode: false,
+            ..on.clone()
+        };
+        let extra = r#","fast_mode":true,"prompt_cache":{"expires_at":3948,"hit_ratio":0.98,"recache_tokens_if_cold":80000}"#;
+        let full = line(&on, None, extra);
+        assert!(
+            full.ends_with("│ Opus 5.6 ↯ max │ ❄ 49m (80k) 98%"),
+            "{full}"
+        );
+        assert!(line(&off, None, extra).ends_with("│ Opus 5.6 max │ ❄ 49m 98%"));
+        // narrower: the stats go first, then the cost, then the countdown
+        let w = visible_width(&full);
+        assert!(line(&on, Some(w - 1), extra).ends_with("❄ 49m (80k)"));
+        assert!(line(&on, Some(w - 5), extra).ends_with("❄ 49m"));
+        assert!(line(&on, Some(w - 12), extra).ends_with("↯ max"));
+        // an expired cache still says what the next request will cost
+        let cold = r#","prompt_cache":{"expires_at":900,"recache_tokens_if_cold":1240000}"#;
+        assert!(line(&on, None, cold).ends_with("│ ❄ COLD (1.2M)"));
+        // null, zero, a wrong type or fast mode off → nothing
+        for json in [
+            r#","fast_mode":false,"prompt_cache":{"expires_at":3948,"recache_tokens_if_cold":null}"#,
+            r#","fast_mode":null,"prompt_cache":{"expires_at":3948,"recache_tokens_if_cold":0}"#,
+            r#","prompt_cache":{"expires_at":3948,"recache_tokens_if_cold":"x"}"#,
+        ] {
+            let got = line(&on, None, json);
+            assert!(got.ends_with("│ Opus 5.6 max │ ❄ 49m"), "{json}: {got}");
+        }
     }
 
     #[test]

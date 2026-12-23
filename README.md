@@ -7,7 +7,7 @@ quota bars with reset countdowns and pace projection, model with its reasoning e
 context bar, prompt-cache countdown, and a git line.
 
 ```
-5h ■■■■■■■■■■■■  1% ⏰4h40m →16% │ 7d ■■■■■■■■■■■■ 16% ⏰2d19h →27% │ Fable 5.1 xhigh ■■■■■■ 8% │ ❄ 49m
+5h ■■■■■■■■■■■■  1% ⏰4h40m →16% │ 7d ■■■■■■■■■■■■ 16% ⏰2d19h →27% │ Fable 5.1 xhigh ■■■■■■ 8% │ ❄ 49m (80k)
 ⎇ development ●  ·  orbit  ·  +965 −253  ·  worktree (🌳1)
 ```
 
@@ -47,7 +47,7 @@ transcript, and never runs git while drawing.
 - **Quota stays fresh across windows.** Claude Code updates a session's 5h/7d numbers only when
   that session calls the API. `csr` shares the freshest reading between all open windows through
   a small cache file, so an idle window does not show stale quota.
-- **Tested on macOS and Linux.** It has 98 unit and integration tests, including a
+- **Tested on macOS and Linux.** It has 100 unit and integration tests, including a
   byte-for-byte golden test against the Python original. The cache directory is RAM-backed on
   Linux (`$XDG_RUNTIME_DIR` or `/dev/shm`), so periodic writes never reach the SSD.
 
@@ -221,7 +221,9 @@ of its keys. Set `CSR_CONFIG` to use another path.
 | `show_projection` | `true` | `→NN%` end-of-window projection |
 | `show_effort` | `true` | reasoning effort after the model name (`xhigh`); hidden when the model has none |
 | `show_cache_stats` | off in `graphite`, on in the other themes | cache hit ratio and misses after `❄`, see [Themes](#themes) |
+| `show_fast_mode` | `true` | `↯` after the model name while fast mode is on |
 | `show_cache_age` | `true` | `❄` prompt-cache countdown |
+| `show_recache` | `true` | `(80k)` after the countdown: tokens to cache again if the cache goes cold; hidden when unknown |
 | `show_project_branch` | `true` | branch and project on line 2 |
 | `show_lines` | `true` | `+added −removed` for the session |
 | `show_ahead_behind` | `false` | commits ahead of and behind upstream |
@@ -289,8 +291,9 @@ Using the same file with the Python tool:
 
 ## How it works
 
-- **stdin.** `rate_limits`, `model`, `effort.level`, `context_window`, `prompt_cache`
-  (`expires_at`, `ttl`, `hit_ratio`, `misses`, `requests`, `last_miss_cause`), `cost`, `workspace` and `cwd`.
+- **stdin.** `rate_limits`, `model`, `effort.level`, `fast_mode`, `context_window`, `prompt_cache`
+  (`expires_at`, `ttl`, `hit_ratio`, `misses`, `requests`, `last_miss_cause`,
+  `recache_tokens_if_cold`), `cost`, `workspace` and `cwd`.
 - **git, read directly.** `.git/HEAD` for the branch, `.git/worktrees/*/gitdir` for live
   worktrees, `.git/config` for the origin URL used in the hyperlinks.
 - **Git cache: `<cache dir>/git/<hash>.json`.** Holds dirty, ahead and behind, filled by a
@@ -307,7 +310,7 @@ Using the same file with the Python tool:
   response by `prompt_cache.expires_at` minus `ttl`, so idle windows cannot bring the old number
   back.
 - **Narrow terminals.** Lines stay 4 columns short of `COLUMNS`, as Claude Code's docs advise.
-  When line 1 does not fit, it drops the cache stats, cache countdown, cost, effort and projections
+  When line 1 does not fit, it drops the cache stats, re-cache cost, cache countdown, cost, effort and projections
   in that order, then halves the quota bars, removes them, and removes the context bar. The
   percentages, countdowns and model name go last.
 - **`<cache dir>`.** On Linux, `$XDG_RUNTIME_DIR/csr`, else `/dev/shm/csr-<uid>` (mode 0700,
