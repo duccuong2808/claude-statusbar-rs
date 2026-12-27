@@ -15,8 +15,8 @@
 //! submodules, split or sparse index, SHA-256 repos, `core.worktree`, and very large indexes,
 //! where the stat walk would cost more than the render.
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
 use std::ffi::OsStr;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -122,7 +122,7 @@ pub fn key(toplevel: &Path) -> Option<u64> {
     match head.strip_prefix("ref:").map(str::trim) {
         Some(r) => {
             resolve_ref(&gd, &cd, r).hash(&mut h);
-            let branch = r.strip_prefix("refs/heads/").unwrap_or(r);
+            let branch = r.trim_prefix("refs/heads/");
             if let Some(up) = upstream_ref(&config, branch) {
                 (&up, resolve_ref(&gd, &cd, &up)).hash(&mut h);
             }
@@ -137,18 +137,21 @@ pub fn key(toplevel: &Path) -> Option<u64> {
     Some(h.finish())
 }
 
+/// The directory part of an index path; empty for the worktree root.
+fn parent(path: &[u8]) -> &[u8] {
+    path.rsplit_once(|&b| b == b'/').map_or(&[], |(dir, _)| dir)
+}
+
 /// Hashes the index's stat, the stat of every changed or racy tracked file and the mtime of
 /// every directory holding one. None for an index layout this walk cannot interpret.
 fn index_part(index_path: &Path, work: &Path, h: &mut DefaultHasher) -> Option<()> {
     let im = fs::metadata(index_path).ok()?;
     let data = fs::read(index_path).ok()?;
     (im.mtime(), im.mtime_nsec(), im.size(), im.ino()).hash(h);
-    let be32 = |p: usize| -> Option<u32> {
-        Some(u32::from_be_bytes(data.get(p..p + 4)?.try_into().ok()?))
-    };
-    let be16 = |p: usize| -> Option<u16> {
-        Some(u16::from_be_bytes(data.get(p..p + 2)?.try_into().ok()?))
-    };
+    let be32 =
+        |p: usize| -> Option<u32> { Some(u32::from_be_bytes(*data.get(p..p + 4)?.as_array()?)) };
+    let be16 =
+        |p: usize| -> Option<u16> { Some(u16::from_be_bytes(*data.get(p..p + 2)?.as_array()?)) };
     if data.get(0..4)? != b"DIRC" {
         return None;
     }
@@ -188,28 +191,27 @@ fn index_part(index_path: &Path, work: &Path, h: &mut DefaultHasher) -> Option<(
                 p += 1;
                 strip = ((strip + 1) << 7) | usize::from(c & 127);
             }
-            let nul = p + data.get(p..)?.iter().position(|&b| b == 0)?;
+            let (suffix, _) = data.get(p..)?.split_once(|&b| b == 0)?;
             built.truncate(built.len().checked_sub(strip)?);
-            built.extend_from_slice(&data[p..nul]);
-            pos = nul + 1;
+            built.extend_from_slice(suffix);
+            pos = p + suffix.len() + 1;
             &built
         } else {
-            let nul = name + data.get(name..)?.iter().position(|&b| b == 0)?;
-            pos += (fixed + (nul - name) + 8) & !7;
-            &data[name..nul]
+            let (path, _) = data.get(name..)?.split_once(|&b| b == 0)?;
+            pos += (fixed + path.len() + 8) & !7;
+            path
         };
         if mode & 0o170000 == 0o160000 {
             return None; // submodule: its own worktree decides whether it is dirty
         }
         // Every parent directory, longest first; once one is known, so are all shorter ones.
         // The index is sorted, so most files share the directory of the one before.
-        let dir_len = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
-        if last_dir.as_slice() != &path[..dir_len] {
+        let mut dir = parent(path);
+        if last_dir != dir {
             last_dir.clear();
-            last_dir.extend_from_slice(&path[..dir_len]);
-            let mut end = dir_len;
-            while end > 0 && dirs.insert(path[..end].to_vec()) {
-                end = path[..end].iter().rposition(|&b| b == b'/').unwrap_or(0);
+            last_dir.extend_from_slice(dir);
+            while !dir.is_empty() && dirs.insert(dir.to_vec()) {
+                dir = parent(dir);
             }
         }
         let stage = (flags >> 12) & 3;
@@ -284,7 +286,7 @@ fn upstream_ref(config: &str, branch: &str) -> Option<String> {
     }
     Some(format!(
         "refs/remotes/{remote}/{}",
-        merge.strip_prefix("refs/heads/").unwrap_or(merge)
+        merge.trim_prefix("refs/heads/")
     ))
 }
 

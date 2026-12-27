@@ -3,7 +3,7 @@
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
-use crate::theme::{find, Rgb, Theme, DEFAULT_THEME, GRAPHITE};
+use crate::theme::{DEFAULT_THEME, GRAPHITE, Rgb, Theme, find};
 
 /// Spacing around the `│` separators (`density` in the config file).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -194,11 +194,12 @@ impl Config {
         if let (Some(w), Some(cr)) = (
             threshold("warning_threshold", c.warning),
             threshold("critical_threshold", c.critical),
-        ) {
-            if 0.0 <= w && w < cr && cr <= 100.0 {
-                c.warning = w;
-                c.critical = cr;
-            }
+        ) && 0.0 <= w
+            && w < cr
+            && cr <= 100.0
+        {
+            c.warning = w;
+            c.critical = cr;
         }
         c
     }
@@ -263,6 +264,7 @@ pub fn set_theme(path: &Path, name: &str) -> Result<(), SetThemeError> {
 mod tests {
     use super::*;
     use crate::theme::GRAPHITE;
+    use std::assert_matches;
 
     #[test]
     fn defaults_when_missing() {
@@ -430,16 +432,17 @@ mod tests {
         );
 
         let before = std::fs::read_to_string(&p).unwrap();
-        assert!(matches!(
+        assert_matches!(
             set_theme(&p, "no-such"),
             Err(SetThemeError::UnknownTheme(_))
-        ));
+        );
         assert_eq!(std::fs::read_to_string(&p).unwrap(), before);
 
         for junk in ["[1,2]", "{not json", "null"] {
             std::fs::write(&p, junk).unwrap();
-            assert!(
-                matches!(set_theme(&p, "nord"), Err(SetThemeError::NotAnObject(_))),
+            assert_matches!(
+                set_theme(&p, "nord"),
+                Err(SetThemeError::NotAnObject(_)),
                 "{junk:?}"
             );
             assert_eq!(std::fs::read_to_string(&p).unwrap(), junk);

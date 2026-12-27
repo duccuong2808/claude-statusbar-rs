@@ -113,10 +113,10 @@ pub fn dirty_with_async_refresh(
 ) -> (Option<bool>, Option<Entry>) {
     let path = cache_path(cache_dir, toplevel);
     let entry = read_entry(&path);
-    if let Some(e) = &entry {
-        if is_current(e, gitkey::key(Path::new(toplevel)), now) {
-            return (e.dirty, entry);
-        }
+    if let Some(e) = &entry
+        && is_current(e, gitkey::key(Path::new(toplevel)), now)
+    {
+        return (e.dirty, entry);
     }
     let inflight = path.with_extension("inflight");
     let inflight_recent = file_age_secs(&inflight).is_some_and(|a| a < INFLIGHT_MAX_AGE_S);
@@ -253,9 +253,7 @@ fn run_git(git: &Path, toplevel: &str, out: &Path, timeout: Duration) -> Option<
     if !status?.success() {
         return None;
     }
-    fs::read(out)
-        .ok()
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
+    fs::read(out).ok().map(String::from_utf8_lossy_owned)
 }
 
 /// The body of `csr git-refresh <toplevel>` and `csr hook`. Runs git (no optional locks, so a
@@ -536,13 +534,15 @@ mod tests {
         let repo = d.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let git = |args: &[&str]| {
-            assert!(Command::new("git")
-                .args(args)
-                .current_dir(&repo)
-                .output()
-                .unwrap()
-                .status
-                .success());
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&repo)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
         };
         git(&["init", "-q"]); // no `-b`: Ubuntu 20.04 ships git 2.25, which lacks it
         git(&[

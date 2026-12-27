@@ -214,10 +214,10 @@ pub fn remote_web_url(remote: &str) -> Option<String> {
         if host.is_empty() || !host.chars().all(word_char) {
             return None;
         }
-        if let Some(p) = port {
-            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
+        if let Some(p) = port
+            && (p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return None;
         }
         (host, &rest[slash + 1..])
     } else {
@@ -240,7 +240,7 @@ pub fn remote_web_url(remote: &str) -> Option<String> {
         (host, path)
     };
     let path = path.trim_end_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path);
+    let path = path.trim_suffix(".git");
     if path.is_empty() || path.contains("..") || !path.chars().all(|c| word_char(c) || c == '/') {
         return None;
     }
@@ -299,21 +299,21 @@ fn web_url_in(gitdir: &Path) -> Option<String> {
     let mut section = String::new();
     for line in text.lines() {
         let l = line.trim();
-        if l.starts_with('[') && l.ends_with(']') {
-            section = l[1..l.len() - 1].to_string();
+        if let Some(name) = l.strip_circumfix('[', ']') {
+            section = name.to_string();
             continue;
         }
         if !section.starts_with("remote \"") {
             continue;
         }
-        if let Some((k, v)) = l.split_once('=') {
-            if k.trim() == "url" {
-                let v = v.trim().to_string();
-                if section == "remote \"origin\"" {
-                    origin.get_or_insert(v);
-                } else {
-                    first_other.get_or_insert(v);
-                }
+        if let Some((k, v)) = l.split_once('=')
+            && k.trim() == "url"
+        {
+            let v = v.trim().to_string();
+            if section == "remote \"origin\"" {
+                origin.get_or_insert(v);
+            } else {
+                first_other.get_or_insert(v);
             }
         }
     }
@@ -344,9 +344,7 @@ pub fn resolve_identity(p: &Payload) -> Identity {
     let project_dir = non_empty(p.workspace.project_dir.as_deref());
     let current_dir =
         non_empty(p.workspace.current_dir.as_deref()).or_else(|| non_empty(Some(&p.cwd)));
-    let cwd_env = std::env::current_dir()
-        .map(|d| d.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let cwd_env = std::env::current_dir().map_or_default(|d| d.to_string_lossy().into_owned());
     let start = PathBuf::from(current_dir.or(project_dir).unwrap_or(&cwd_env));
 
     // One walk up from `start`; everything else is read from the directories it found.
@@ -379,11 +377,7 @@ pub fn resolve_identity(p: &Payload) -> Identity {
         .or_else(|| current_dir.map(basename))
         .unwrap_or_else(|| {
             let b = basename(&cwd_env);
-            if b.is_empty() {
-                "?".to_string()
-            } else {
-                b
-            }
+            if b.is_empty() { "?".to_string() } else { b }
         });
     let web_url = gitdir.as_deref().and_then(web_url_in);
 
@@ -515,7 +509,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let repo = d.path().join("r");
         write(&repo.join(".git/HEAD"), "ref: refs/heads/main\n");
-        write(&repo.join(".git/config"), "[core]\n\tbare = false\n[remote \"up\"]\n\turl = git@h.com:a/b.git\n[remote \"origin\"]\n\turl = git@github.com:x/y.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n");
+        write(
+            &repo.join(".git/config"),
+            "[core]\n\tbare = false\n[remote \"up\"]\n\turl = git@h.com:a/b.git\n[remote \"origin\"]\n\turl = git@github.com:x/y.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n",
+        );
         assert_eq!(read_web_url(&repo), Some("https://github.com/x/y".into()));
         let wt = d.path().join("r-wt");
         write(&repo.join(".git/worktrees/wt/HEAD"), "ref: refs/heads/t\n");

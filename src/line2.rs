@@ -4,8 +4,8 @@
 use std::fmt::Write as _;
 
 use crate::config::Config;
-use crate::identity::{branch_web_url, strip_repo_prefix, Identity};
-use crate::theme::{blend, fg, Rgb, ITAL, RESET};
+use crate::identity::{Identity, branch_web_url, strip_repo_prefix};
+use crate::theme::{ITAL, RESET, Rgb, blend, fg};
 
 /// Everything line 2 shows: project, branch, git state, activity.
 #[derive(Debug, Clone, Copy)]

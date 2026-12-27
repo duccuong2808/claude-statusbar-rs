@@ -98,7 +98,7 @@ pub fn visible_width(s: &str) -> usize {
 
 /// `_sgr_active`: does an SGR sequence leave styling on?
 fn sgr_state(active: bool, seq: &str) -> bool {
-    let Some(params) = seq.strip_prefix("\x1b[").and_then(|s| s.strip_suffix('m')) else {
+    let Some(params) = seq.strip_circumfix("\x1b[", 'm') else {
         return active;
     };
     if !params

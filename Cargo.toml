@@ -1,8 +1,8 @@
 [package]
 name = "claude-statusbar-rs"
 version = "0.1.1"
-edition = "2021"
-rust-version = "1.87"
+edition = "2024"
+rust-version = "1.101"
 description = "Fast single-binary Claude Code status line (aurora/graphite look of claude-statusbar)"
 
 [lib]
@@ -28,6 +28,7 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+trim-paths = "all" # no paths of the build machine in the binary
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

@@ -283,7 +283,7 @@ mod tests {
             merge(r(50.0, 950.0, 800.0), None, None, now, len),
             r(50.0, 950.0, 800.0)
         ); // inside the 60 s grace
-           // an implausible incoming reset (further than window + 1 day) is ignored
+        // an implausible incoming reset (further than window + 1 day) is ignored
         assert_eq!(
             merge(None, r(5.0, now + len + 86400.0 + 1.0, now), None, now, len),
             None

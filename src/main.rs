@@ -6,10 +6,10 @@ use std::process;
 
 use serde::Deserialize;
 
-use csr::config::{config_path, Config};
+use csr::config::{Config, config_path};
 use csr::gitcache::Trigger;
 use csr::payload::Payload;
-use csr::render::{render, Env};
+use csr::render::{Env, render};
 use csr::width::clip_lines;
 
 /// `$HOME`, else the passwd entry (`std::env::home_dir`); `/` only when neither exists.
