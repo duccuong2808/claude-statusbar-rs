@@ -1,6 +1,6 @@
 //! Pure string formatters transcribed from core.py / activity.py / predict.py / progress.py.
 
-use crate::theme::{severity, Rgb, Theme};
+use crate::theme::{Rgb, Theme, severity};
 
 pub const FIVE_HOUR_S: f64 = 5.0 * 3600.0;
 pub const SEVEN_DAY_S: f64 = 7.0 * 86400.0;
@@ -179,11 +179,11 @@ pub fn projection_chip(
     let raw = used + used / elapsed * ttr;
     let proj = raw.clamp(0.0, 100.0);
     let mut chip = format!("→{}%", round_even(proj));
-    if proj >= 99.5 {
-        if let Some(eta) = depletion_eta(used, ttr, raw) {
-            chip.push('·');
-            chip.push_str(&format_eta(eta));
-        }
+    if proj >= 99.5
+        && let Some(eta) = depletion_eta(used, ttr, raw)
+    {
+        chip.push('·');
+        chip.push_str(&format_eta(eta));
     }
     chip
 }
@@ -193,16 +193,12 @@ fn depletion_eta(used: f64, ttr: f64, raw: f64) -> Option<f64> {
         return None;
     }
     let eta = ttr * (100.0 - used) / (raw - used);
-    if eta < ttr {
-        Some(eta)
-    } else {
-        None
-    }
+    if eta < ttr { Some(eta) } else { None }
 }
 
 /// progress.projection_pct: regex `→?\s*(\d+(?:\.\d+)?)%` anchored at the start.
 pub fn projection_pct(chip: &str) -> Option<f64> {
-    let body = chip.strip_prefix('→').unwrap_or(chip).trim_start();
+    let body = chip.trim_prefix('→').trim_start();
     let end = body.find('%')?;
     let num = &body[..end];
     if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit() || b == b'.') {

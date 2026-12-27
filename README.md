@@ -185,7 +185,7 @@ xattr -d com.apple.quarantine ~/.local/bin/csr 2>/dev/null   # macOS, if downloa
 The binary is not signed, so macOS refuses to run one a browser downloaded until the quarantine
 flag is removed as above. `gh release download` and `curl` do not set the flag.
 
-**From source.** Rust 1.87 or newer:
+**From source.** Rust 1.101 or newer (`rustup update stable`):
 
 ```bash
 git clone https://github.com/duccuong2808/claude-statusbar-rs

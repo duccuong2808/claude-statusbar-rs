@@ -5,16 +5,16 @@ use std::path::PathBuf;
 use crate::account::Login;
 use crate::config::Config;
 use crate::format::{
-    cache_remaining, countdown_emoji, format_duration_short, format_lines, format_tokens,
-    projection_chip, reset_5h, reset_7d, Reset5h, FIVE_HOUR_S, MIN_ELAPSED_5H, MIN_ELAPSED_7D,
-    SEVEN_DAY_S,
+    FIVE_HOUR_S, MIN_ELAPSED_5H, MIN_ELAPSED_7D, Reset5h, SEVEN_DAY_S, cache_remaining,
+    countdown_emoji, format_duration_short, format_lines, format_tokens, projection_chip, reset_5h,
+    reset_7d,
 };
 use crate::gitcache::dirty_with_async_refresh;
-use crate::identity::{resolve_identity, Identity};
-use crate::line1::{render_line1, Bars, CacheStats, Line1Input};
-use crate::line2::{render_line2, Line2Input};
+use crate::identity::{Identity, resolve_identity};
+use crate::line1::{Bars, CacheStats, Line1Input, render_line1};
+use crate::line2::{Line2Input, render_line2};
 use crate::payload::{Payload, PromptCache, Window};
-use crate::quota::{reconcile, store_path, too_far, Reading};
+use crate::quota::{Reading, reconcile, store_path, too_far};
 use crate::width::{clip_lines, visible_width};
 
 /// Both lines drawn with made-up values that use every colour of `cfg.theme` (a warm and a
@@ -223,8 +223,7 @@ fn recache_text(p: &Payload, cfg: &Config) -> String {
         .as_ref()
         .filter(|_| cfg.show_recache)
         .and_then(|c| c.recache_tokens_if_cold)
-        .map(format_tokens)
-        .unwrap_or_default()
+        .map_or_default(format_tokens)
 }
 
 /// `effort.level` when shown; empty when switched off or the model has no effort parameter.

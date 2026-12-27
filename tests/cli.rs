@@ -63,14 +63,16 @@ fn hook_refreshes_the_git_cache_for_the_session_cwd() {
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(repo.join("f.txt"), "1\n").unwrap();
     let git = |args: &[&str]| {
-        assert!(Command::new("git")
-            .args(["-c", "user.email=t@t", "-c", "user.name=t"])
-            .args(args)
-            .current_dir(&repo)
-            .output()
-            .unwrap()
-            .status
-            .success());
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
     };
     git(&["init", "-q"]);
     git(&["add", "."]);

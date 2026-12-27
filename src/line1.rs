@@ -3,7 +3,7 @@
 
 use crate::config::Config;
 use crate::format::{projection_color, round_even, window_severity_rgb};
-use crate::theme::{blend, fg, severity, Rgb, Theme, BOLD, RESET};
+use crate::theme::{BOLD, RESET, Rgb, Theme, blend, fg, severity};
 
 /// The session's prompt-cache record, drawn after the `❄` countdown.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -265,10 +265,7 @@ pub fn render_line1(cfg: &Config, inp: &Line1Input) -> String {
         } else {
             format!(" {mute}({}){RESET}", inp.recache_text)
         };
-        let stats = inp
-            .cache_stats
-            .map(|s| cache_stats_text(t, s))
-            .unwrap_or_default();
+        let stats = inp.cache_stats.map_or_default(|s| cache_stats_text(t, s));
         parts.push(format!(
             "{}❄ {}{RESET}{recache}{stats}",
             fg(cache_color(t, inp.cache_text)),
