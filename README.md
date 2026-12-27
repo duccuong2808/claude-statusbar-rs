@@ -353,3 +353,9 @@ sleep 6
 date +%s.%N > $P/tests/fixtures/golden-orbit.now
 HOME=$FAKEHOME COLUMNS=182 cs < $P/tests/fixtures/stdin-orbit.json | grep -v 'New looks' > $P/tests/fixtures/golden-orbit.raw
 ```
+
+## License
+
+MIT, see [LICENSE](LICENSE). Portions are ported from
+[claude-code-usage-bar](https://github.com/leeguooooo/claude-code-usage-bar) by leeguooooo, also
+MIT.

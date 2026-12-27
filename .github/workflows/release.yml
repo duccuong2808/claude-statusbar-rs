@@ -68,7 +68,7 @@ jobs:
         run: |
           name=csr-${{ matrix.target }}
           mkdir "$name"
-          cp target/${{ matrix.target }}/release/csr README.md "$name"/
+          cp target/${{ matrix.target }}/release/csr README.md LICENSE "$name"/
           tar -czf "$name.tar.gz" "$name"
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
       - uses: actions/upload-artifact@v7
