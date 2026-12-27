@@ -1,6 +1,6 @@
 # csr: a Claude Code status line that costs almost nothing to run
 
-`csr` is a single Rust binary (~640 KiB, few dependencies: `serde` / `serde_json`, `memchr`
+`csr` is a single Rust binary (~570 KiB, few dependencies: `serde` / `serde_json`, `memchr`
 and `unicode-width`) that draws the `aurora` look of
 [claude-statusbar](https://github.com/leeguooooo/claude-code-usage-bar) 3.52.2: 5-hour and 7-day
 quota bars with reset countdowns and pace projection, model with its reasoning effort and a

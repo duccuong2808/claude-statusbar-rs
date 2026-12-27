@@ -23,7 +23,7 @@ unicode-width = "0.2"
 tempfile = "3"
 
 [profile.release]
-opt-level = 3
+opt-level = "s" # as fast as 3 here (the time goes to system calls), smaller in memory and on disk
 lto = "fat"
 codegen-units = 1
 panic = "abort"

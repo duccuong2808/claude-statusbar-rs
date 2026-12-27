@@ -24,14 +24,89 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use crate::identity::resolve_gitdir;
+use crate::identity::gitdir_at;
 
 /// Above this many index entries the walk is no longer cheap; use the time-to-live instead.
 pub const MAX_ENTRIES: u32 = 20_000;
 
+/// What the index records about one tracked file.
+#[derive(Clone, Copy)]
+struct Tracked {
+    mtime: i64,
+    mtime_nsec: i64,
+    ino: u32,
+    size: u32,
+    /// Conflicted or not checked out: status depends only on the index, not on the file.
+    index_only: bool,
+}
+
+/// What the fingerprint takes in about one tracked file.
+enum Change {
+    /// The file still matches its index entry: nothing.
+    None,
+    IndexOnly,
+    Missing,
+    /// It differs, or is racy: its current mtime, size and inode.
+    Stat(i64, i64, u64, u64),
+}
+
+impl Change {
+    fn hash(&self, path: &[u8], h: &mut DefaultHasher) {
+        match *self {
+            Change::None => {}
+            Change::IndexOnly => path.hash(h),
+            Change::Missing => (path, "missing").hash(h),
+            Change::Stat(s, ns, size, ino) => (path, s, ns, size, ino).hash(h),
+        }
+    }
+}
+
+/// Compares tracked files with their index entries, reusing one buffer for the full paths.
+struct Checker {
+    full: Vec<u8>,
+    root: usize,
+    /// The index's own mtime: a file not older than it may have changed unnoticed.
+    racy_at: (i64, i64),
+}
+
+impl Checker {
+    fn new(work: &Path, racy_at: (i64, i64)) -> Self {
+        let mut full = work.as_os_str().as_bytes().to_vec();
+        if full.last() != Some(&b'/') {
+            full.push(b'/');
+        }
+        Checker {
+            root: full.len(),
+            full,
+            racy_at,
+        }
+    }
+
+    fn check(&mut self, path: &[u8], t: Tracked) -> Change {
+        if t.index_only {
+            return Change::IndexOnly;
+        }
+        self.full.truncate(self.root);
+        self.full.extend_from_slice(path);
+        let Ok(m) = fs::symlink_metadata(OsStr::from_bytes(&self.full)) else {
+            return Change::Missing;
+        };
+        let same = m.mtime() == t.mtime
+            && (t.mtime_nsec == 0 || m.mtime_nsec() == t.mtime_nsec)
+            && m.size() as u32 == t.size
+            && m.ino() as u32 == t.ino;
+        let racy = (m.mtime(), m.mtime_nsec()) >= self.racy_at;
+        if same && !racy {
+            Change::None
+        } else {
+            Change::Stat(m.mtime(), m.mtime_nsec(), m.size(), m.ino())
+        }
+    }
+}
+
 /// The fingerprint of `toplevel`'s worktree, or None when it cannot be judged without git.
 pub fn key(toplevel: &Path) -> Option<u64> {
-    let gd = resolve_gitdir(toplevel)?;
+    let gd = gitdir_at(toplevel)?;
     let cd = common_dir(&gd);
     let config = fs::read_to_string(cd.join("config")).unwrap_or_default();
     let flat = config.to_ascii_lowercase().replace([' ', '\t'], "");
@@ -85,7 +160,9 @@ fn index_part(index_path: &Path, work: &Path, h: &mut DefaultHasher) -> Option<(
     let racy_at = (im.mtime(), im.mtime_nsec());
     let mut dirs: HashSet<Vec<u8>> = HashSet::new();
     dirs.insert(Vec::new()); // the worktree root
-    let mut path: Vec<u8> = Vec::new();
+    let mut checker = Checker::new(work, racy_at);
+    let mut last_dir: Vec<u8> = Vec::new();
+    let mut built: Vec<u8> = Vec::new();
     let mut pos = 12;
     for _ in 0..count {
         let (m_s, m_ns) = (i64::from(be32(pos + 8)?), i64::from(be32(pos + 12)?));
@@ -99,7 +176,7 @@ fn index_part(index_path: &Path, work: &Path, h: &mut DefaultHasher) -> Option<(
             (62, 0)
         };
         let name = pos + fixed;
-        if version == 4 {
+        let path: &[u8] = if version == 4 {
             // Prefix-compressed: a varint of bytes to drop from the previous path, then the
             // NUL-terminated suffix.
             let mut p = name;
@@ -112,46 +189,39 @@ fn index_part(index_path: &Path, work: &Path, h: &mut DefaultHasher) -> Option<(
                 strip = ((strip + 1) << 7) | usize::from(c & 127);
             }
             let nul = p + data.get(p..)?.iter().position(|&b| b == 0)?;
-            path.truncate(path.len().checked_sub(strip)?);
-            path.extend_from_slice(&data[p..nul]);
+            built.truncate(built.len().checked_sub(strip)?);
+            built.extend_from_slice(&data[p..nul]);
             pos = nul + 1;
+            &built
         } else {
             let nul = name + data.get(name..)?.iter().position(|&b| b == 0)?;
-            path.clear();
-            path.extend_from_slice(&data[name..nul]);
             pos += (fixed + (nul - name) + 8) & !7;
-        }
+            &data[name..nul]
+        };
         if mode & 0o170000 == 0o160000 {
             return None; // submodule: its own worktree decides whether it is dirty
         }
         // Every parent directory, longest first; once one is known, so are all shorter ones.
-        let mut end = path.len();
-        while let Some(i) = path[..end].iter().rposition(|&b| b == b'/') {
-            if !dirs.insert(path[..i].to_vec()) {
-                break;
+        // The index is sorted, so most files share the directory of the one before.
+        let dir_len = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
+        if last_dir.as_slice() != &path[..dir_len] {
+            last_dir.clear();
+            last_dir.extend_from_slice(&path[..dir_len]);
+            let mut end = dir_len;
+            while end > 0 && dirs.insert(path[..end].to_vec()) {
+                end = path[..end].iter().rposition(|&b| b == b'/').unwrap_or(0);
             }
-            end = i;
         }
         let stage = (flags >> 12) & 3;
         let skip = flags & 0x8000 != 0 || ext & 0x4000 != 0; // assume-valid, skip-worktree
-        if stage != 0 || skip {
-            path.hash(h); // conflicted / not checked out: status depends only on the index
-            continue;
-        }
-        let file = work.join(OsStr::from_bytes(&path));
-        match fs::symlink_metadata(&file) {
-            Ok(m) => {
-                let same = m.mtime() == m_s
-                    && (m_ns == 0 || m.mtime_nsec() == m_ns)
-                    && m.size() as u32 == size
-                    && m.ino() as u32 == ino;
-                let racy = (m.mtime(), m.mtime_nsec()) >= racy_at;
-                if !same || racy {
-                    (&path, m.mtime(), m.mtime_nsec(), m.size(), m.ino()).hash(h);
-                }
-            }
-            Err(_) => (&path, "missing").hash(h),
-        }
+        let tracked = Tracked {
+            mtime: m_s,
+            mtime_nsec: m_ns,
+            ino,
+            size,
+            index_only: stage != 0 || skip,
+        };
+        checker.check(path, tracked).hash(path, h);
     }
     // Split index ("link") or sparse index ("sdir"): the entries above are not the whole story.
     let trailer = 20;
