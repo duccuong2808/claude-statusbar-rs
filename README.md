@@ -308,7 +308,8 @@ Using the same file with the Python tool:
   - Each entry stores the fingerprint (`src/gitkey.rs`) taken just before its git run.
   - A render reuses the entry while the fingerprint matches (up to 10 minutes) and spawns a
     refresh the moment it differs.
-  - Lock and in-flight markers keep at most one git run per repo.
+  - A file lock and an in-flight marker keep at most one git run per repo. The system releases
+    the lock when its holder ends, so a killed refresh blocks nobody.
   - A hung git is killed together with its process group after 5 s.
 - **Shared quota: `<cache dir>/rate_latest.json`.** The freshest 5h/7d reading seen by any
   window. The later reset wins; with the same reset, the higher percentage wins,

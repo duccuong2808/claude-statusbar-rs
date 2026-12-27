@@ -5,7 +5,7 @@
 //! The render path only reads the cache; a stale cache spawns a detached `csr git-refresh`.
 
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, File, TryLockError};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -21,7 +21,6 @@ pub const TTL_S: f64 = 30.0;
 /// core.excludesFile edited in place).
 pub const MAX_AGE_S: f64 = 600.0;
 pub const INFLIGHT_MAX_AGE_S: f64 = 30.0;
-const LOCK_MAX_AGE_S: u64 = 60;
 /// `git status` gets this long before it is killed (a hung git must never pile up children).
 pub const GIT_TIMEOUT_S: f64 = 5.0;
 /// Exit polling interval. A typical git run is ~10 ms, so a coarse poll would mostly be waiting;
@@ -90,15 +89,15 @@ pub fn is_current(e: &Entry, key: Option<u64>, now: f64) -> bool {
 }
 
 /// None when the file is missing. An mtime in the future (clock stepped back, or a network /
-/// drvfs filesystem whose clock runs ahead) counts as fresh while it is within the lock lifetime
-/// and as very old beyond it, so a stranded marker is still cleared eventually but a live one is
-/// never mistaken for stale.
+/// drvfs filesystem whose clock runs ahead) counts as fresh while it is within the marker's
+/// lifetime and as very old beyond it, so a stranded marker does not hold off refreshes for long
+/// but a live one is never mistaken for stale.
 fn file_age_secs(path: &Path) -> Option<f64> {
     let modified = fs::metadata(path).ok()?.modified().ok()?;
     Some(
         match std::time::SystemTime::now().duration_since(modified) {
             Ok(age) => age.as_secs_f64(),
-            Err(e) if e.duration().as_secs_f64() > LOCK_MAX_AGE_S as f64 => f64::MAX,
+            Err(e) if e.duration().as_secs_f64() > INFLIGHT_MAX_AGE_S => f64::MAX,
             Err(_) => 0.0,
         },
     )
@@ -214,7 +213,7 @@ fn write_entry(path: &Path, e: &Entry) {
 /// fill a pipe), polling for exit until `timeout`; on expiry the child is killed and reaped.
 /// Returns the output text only for a successful exit.
 fn run_git(git: &Path, toplevel: &str, out: &Path, timeout: Duration) -> Option<String> {
-    let file = fs::File::create(out).ok()?;
+    let file = File::create(out).ok()?;
     let mut child = Command::new(git)
         .args([
             "-C",
@@ -316,38 +315,31 @@ pub fn refresh_with(
         write_entry(&path, &entry);
     }
     let _ = fs::remove_file(&inflight);
-    let _ = fs::remove_file(&lock);
+    let _ = lock.unlock();
 }
 
-/// Takes `<entry>.lock`, first clearing one stranded past LOCK_MAX_AGE_S. A render's child gives
-/// up at once when it is held; the hook polls for up to LOCK_WAIT.
-fn acquire_lock(path: &Path, trigger: Trigger) -> Option<PathBuf> {
+/// Locks `<entry>.lock`. A render's child gives up at once when another refresh holds it; the hook
+/// polls for up to LOCK_WAIT, not longer, so hooks cannot pile up behind a holder that hangs. The
+/// system releases the lock when its holder ends, however that happens. The file itself stays:
+/// removing it would let a third refresh lock a new file while a second still waits on this one.
+fn acquire_lock(path: &Path, trigger: Trigger) -> Option<File> {
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
     }
-    let lock = path.with_extension("lock");
+    let lock = File::create(path.with_extension("lock")).ok()?;
     let wait = match trigger {
         Trigger::Render => Duration::ZERO,
         Trigger::Hook => LOCK_WAIT,
     };
     let deadline = Instant::now() + wait;
-    loop {
-        if file_age_secs(&lock).is_some_and(|age| age >= LOCK_MAX_AGE_S as f64) {
-            let _ = fs::remove_file(&lock);
-        }
-        let taken = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock)
-            .is_ok();
-        if taken {
-            return Some(lock);
-        }
+    while let Err(TryLockError::WouldBlock) = lock.try_lock() {
         if Instant::now() >= deadline {
             return None;
         }
         std::thread::sleep(LOCK_POLL);
     }
+    // Held, or on a file system without locks: then at worst two refreshes run git at once.
+    Some(lock)
 }
 
 #[cfg(test)]
@@ -504,27 +496,23 @@ mod tests {
         refresh(&home, &top, Trigger::Render);
         // Another refresh holds the lock, its fingerprint taken before this edit.
         fs::write(repo.join("f.txt"), "2\n").unwrap();
-        let lock = path.with_extension("lock");
-        fs::write(&lock, b"").unwrap();
+        let lock = File::create(path.with_extension("lock")).unwrap();
+        lock.lock().unwrap();
 
         // A render's child gives up and leaves the entry alone ...
         refresh(&home, &top, Trigger::Render);
         assert_eq!(read_entry(&path).unwrap().dirty, Some(false));
 
         // ... the hook waits for the holder to finish, then refreshes.
-        let release = std::thread::spawn({
-            let lock = lock.clone();
-            move || {
-                std::thread::sleep(Duration::from_millis(150));
-                fs::remove_file(lock).unwrap();
-            }
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            lock.unlock().unwrap();
         });
         let t0 = Instant::now();
         refresh(&home, &top, Trigger::Hook);
         release.join().unwrap();
         assert!(t0.elapsed() >= Duration::from_millis(100), "did not wait");
         assert_eq!(read_entry(&path).unwrap().dirty, Some(true));
-        assert!(!lock.exists());
     }
 
     #[test]
@@ -568,7 +556,6 @@ mod tests {
             read_entry(&cache_path(&home, &top)).unwrap().dirty,
             Some(true)
         );
-        assert!(!cache_path(&home, &top).with_extension("lock").exists());
         assert!(!cache_path(&home, &top).with_extension("inflight").exists());
     }
 
@@ -615,7 +602,7 @@ mod tests {
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| !n.ends_with(".json"))
+            .filter(|n| !n.ends_with(".json") && !n.ends_with(".lock"))
             .collect();
         v.sort();
         v
@@ -703,56 +690,36 @@ mod tests {
     }
 
     #[test]
-    fn lock_far_in_the_future_counts_as_stale() {
+    fn a_lock_file_nobody_holds_does_not_block() {
+        // what a killed refresh, or csr 0.1.1, leaves behind
         let d = tempfile::tempdir().unwrap();
         let home = d.path().join("home");
         let git = fake_git(d.path(), "printf '## main\\n M x\\n'");
         let path = cache_path(&home, "/repo");
         seed(&path, false, 1000.0);
-        let lock = fs::File::create(path.with_extension("lock")).unwrap();
-        lock.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2 * 3600))
-            .unwrap();
-        drop(lock);
+        fs::write(path.with_extension("lock"), b"").unwrap();
         refresh_with(
             &home,
             "/repo",
             &git,
-            std::time::Duration::from_secs(5),
+            Duration::from_secs(5),
             Trigger::Render,
         );
-        let e = read_entry(&path).unwrap();
-        assert_eq!(e.dirty, Some(true));
-        assert!(e.ts > 1000.0);
-        assert_eq!(leftovers(&path), Vec::<String>::new());
+        assert_eq!(read_entry(&path).unwrap().dirty, Some(true));
     }
 
     #[test]
-    fn lock_slightly_in_the_future_counts_as_live() {
-        // a filesystem clock running a little ahead (NFS / SMB / drvfs) must not make a live
-        // refresh's lock look stale
+    fn marker_from_the_future_is_fresh_only_within_its_lifetime() {
         let d = tempfile::tempdir().unwrap();
-        let home = d.path().join("home");
-        let git = fake_git(d.path(), "printf '## main\\n M x\\n'");
-        let path = cache_path(&home, "/repo");
-        seed(&path, false, 1000.0);
-        let lock = fs::File::create(path.with_extension("lock")).unwrap();
-        lock.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(30))
-            .unwrap();
-        drop(lock);
-        refresh_with(
-            &home,
-            "/repo",
-            &git,
-            std::time::Duration::from_secs(5),
-            Trigger::Render,
-        );
-        let e = read_entry(&path).unwrap();
-        assert_eq!(
-            (e.dirty, e.ts),
-            (Some(false), 1000.0),
-            "entry rewritten although the lock is live"
-        );
-        assert!(path.with_extension("lock").exists());
+        let path = d.path().join("x.inflight");
+        let age = |ahead| {
+            let f = File::create(&path).unwrap();
+            f.set_modified(std::time::SystemTime::now() + Duration::from_secs(ahead))
+                .unwrap();
+            file_age_secs(&path).unwrap()
+        };
+        assert_eq!(age(20), 0.0);
+        assert_eq!(age(7200), f64::MAX);
     }
 
     #[test]
