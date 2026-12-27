@@ -1,7 +1,7 @@
 # csr: a Claude Code status line that costs almost nothing to run
 
-`csr` is a single Rust binary (~640 KiB, two crates of dependencies: `serde` / `serde_json` and
-`unicode-width`) that draws the `aurora` look of
+`csr` is a single Rust binary (~640 KiB, few dependencies: `serde` / `serde_json`, `memchr`
+and `unicode-width`) that draws the `aurora` look of
 [claude-statusbar](https://github.com/leeguooooo/claude-code-usage-bar) 3.52.2: 5-hour and 7-day
 quota bars with reset countdowns and pace projection, model with its reasoning effort and a
 context bar, prompt-cache countdown, and a git line.
@@ -47,7 +47,7 @@ transcript, and never runs git while drawing.
 - **Quota stays fresh across windows.** Claude Code updates a session's 5h/7d numbers only when
   that session calls the API. `csr` shares the freshest reading between all open windows through
   a small cache file, so an idle window does not show stale quota.
-- **Tested on macOS and Linux.** It has 104 unit and integration tests, including a
+- **Tested on macOS and Linux.** It has 110 unit and integration tests, including a
   byte-for-byte golden test against the Python original. The cache directory is RAM-backed on
   Linux (`$XDG_RUNTIME_DIR` or `/dev/shm`), so periodic writes never reach the SSD.
 
@@ -87,10 +87,14 @@ Read these before choosing `csr`.
   not tool calls, so the hook does not see them.
 - **Simpler numbers than the Python original.** The `→NN%` projection is a plain average pace
   with no smoothing. The prompt-cache countdown shows whole minutes (`❄ 4m`, `❄ <1m`), not
-  `4m23s`. The shared quota file holds one account:
-  after a switch it shows the old numbers until the new account's first response. Context and
+  `4m23s`. Context and
   cache come only from Claude Code's stdin fields; there is no transcript fallback when a field
   is missing.
+- **One account at a time per config directory.** After a `/login` to another account the quota
+  shows `--%` until its first response. Two accounts used side by side need a
+  `CLAUDE_CONFIG_DIR` each. `csr` recognizes the account by `oauthAccount` in `.claude.json`,
+  which Claude Code does not document; if that goes away, the old numbers stay until the new
+  account's first response.
 - **Small project.** It has one maintainer. The benchmarks below come from one machine and
   version 0.1.0.
 
@@ -313,6 +317,11 @@ Using the same file with the Python tool:
   has reset shows `--%` until the next response. `csr` dates a
   response by `prompt_cache.expires_at` minus `ttl`, so idle windows cannot bring the old number
   back.
+  - The file also holds a hash of the signed-in account and organization, read from
+    `~/.claude.json` (`src/account.rs`). No name, email or id is stored. When it changes, the
+    old readings are dropped and what idle sessions still send from before is ignored.
+  - With `CLAUDE_CONFIG_DIR` set, the login is read from there and the file is
+    `rate_latest-<hash>.json`.
 - **Narrow terminals.** Lines stay 4 columns short of `COLUMNS`, as Claude Code's docs advise.
   When line 1 does not fit, it drops the cache stats, re-cache cost, cache countdown, cost, effort and projections
   in that order, then halves the quota bars, removes them, and removes the context bar. The

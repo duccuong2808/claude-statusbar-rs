@@ -1,5 +1,6 @@
 //! Fast single-binary Claude Code status line: rendering, config, git and quota caches.
 
+pub mod account;
 pub mod atomic_file;
 pub mod cachedir;
 pub mod clock;
