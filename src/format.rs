@@ -211,12 +211,12 @@ pub fn projection_pct(chip: &str) -> Option<f64> {
     num.parse::<f64>().ok()
 }
 
-/// progress._projection_color: `chip.lstrip("→").rstrip("%")` then `int()`; failure → mute.
+/// progress._projection_color, except that a chip with a depletion time (`→100%·40m`) keeps its
+/// severity; Python fails to parse it and draws it muted. `→--` → mute.
 pub fn projection_color(t: &Theme, chip: &str) -> Rgb {
-    let body = chip.trim_start_matches('→').trim_end_matches('%');
-    match body.trim().parse::<i64>() {
-        Ok(v) if (v as f64) >= PROJECTION_CRITICAL => t.s_hot,
-        Ok(v) if (v as f64) >= PROJECTION_WARNING => t.s_warn,
+    match projection_pct(chip) {
+        Some(p) if p >= PROJECTION_CRITICAL => t.s_hot,
+        Some(p) if p >= PROJECTION_WARNING => t.s_warn,
         _ => t.mute,
     }
 }
@@ -399,8 +399,8 @@ mod tests {
         assert_eq!(projection_color(&GRAPHITE, "→70%"), GRAPHITE.s_warn);
         assert_eq!(projection_color(&GRAPHITE, "→85%"), GRAPHITE.s_hot);
         assert_eq!(projection_color(&GRAPHITE, "→--"), GRAPHITE.mute);
-        // Python quirk: int("100%·40m") fails → mute
-        assert_eq!(projection_color(&GRAPHITE, "→100%·40m"), GRAPHITE.mute);
+        // unlike Python, whose int("100%·40m") fails, the depletion time keeps the severity
+        assert_eq!(projection_color(&GRAPHITE, "→100%·40m"), GRAPHITE.s_hot);
         // window color follows the projection when one exists, else current usage
         assert_eq!(
             window_severity_rgb(&GRAPHITE, Some(1.0), "→16%", 30.0, 70.0),

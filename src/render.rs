@@ -13,7 +13,7 @@ use crate::identity::{resolve_identity, Identity};
 use crate::line1::{render_line1, Bars, CacheStats, Line1Input};
 use crate::line2::{render_line2, Line2Input};
 use crate::payload::{Payload, PromptCache, Window};
-use crate::quota::{reconcile, Reading};
+use crate::quota::{reconcile, too_far, Reading};
 use crate::width::{clip_lines, visible_width};
 
 /// Both lines drawn with made-up values that use every colour of `cfg.theme` (a warm and a
@@ -103,10 +103,14 @@ struct Quota {
 }
 
 impl Quota {
-    /// The shared store's reading when it has one, else this stdin window verbatim (Python
-    /// trusts fresh stdin the same way).
-    fn new(merged: Option<Reading>, stdin: Option<&Window>) -> Self {
-        match (merged, stdin.filter(|w| w.is_present())) {
+    /// The shared store's reading when it has one, else this stdin window verbatim if the store
+    /// cannot judge it (no reset time, or one implausibly far ahead). Any other stdin window was
+    /// turned down as out of date: already reset, or from before an account switch.
+    fn new(merged: Option<Reading>, stdin: Option<&Window>, now: f64, window_len: f64) -> Self {
+        let unjudged = |w: &&Window| {
+            w.is_present() && w.reset_time().is_none_or(|r| too_far(r, now, window_len))
+        };
+        match (merged, stdin.filter(unjudged)) {
             (Some(r), _) => Quota {
                 pct: Some(r.used_pct),
                 resets_at: Some(r.resets_at),
@@ -152,7 +156,10 @@ fn quotas(p: &Payload, env: &Env) -> (Quota, Quota) {
         reading(in5, observed_at),
         reading(in7, observed_at),
     );
-    (Quota::new(m5, in5), Quota::new(m7, in7))
+    (
+        Quota::new(m5, in5, env.now, FIVE_HOUR_S),
+        Quota::new(m7, in7, env.now, SEVEN_DAY_S),
+    )
 }
 
 /// core.get_current_model + `display_name if display_name != 'Unknown' else model_id`, and the
@@ -731,6 +738,77 @@ mod tests {
             out.starts_with("5h ■■■■■■■■■■■■ --% ⏰-- │ 7d ■■■■■■■■■■■■ 16% ⏰2d19h"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn a_window_that_already_reset_shows_no_old_percentage() {
+        let cfg = Config::default();
+        let home = tempfile::tempdir().unwrap();
+        let p: Payload = serde_json::from_str(
+            r#"{"cwd":"/nonexistent/x","rate_limits":{"five_hour":{"used_percentage":90,"resets_at":10000},"seven_day":{"used_percentage":80,"resets_at":400000}}}"#,
+        )
+        .unwrap();
+        let at = |now| {
+            let env = Env {
+                now,
+                cache_dir: home.path().to_path_buf(),
+                columns: None,
+            };
+            strip_ansi(&render(&p, &cfg, &env))
+        };
+        // inside the grace period the last reading still stands
+        let out = at(10030.0);
+        assert!(out.starts_with("5h ■■■■■■■■■■■■ 90% ⏰0m"), "{out}");
+        let out = at(17200.0);
+        assert!(
+            out.starts_with("5h ■■■■■■■■■■■■ --% ⏰-- │ 7d ■■■■■■■■■■■■ 80% ⏰4d10h"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn the_old_account_stays_hidden_after_the_new_accounts_window_resets() {
+        let cfg = Config {
+            show_project_branch: false,
+            ..Default::default()
+        };
+        let home = tempfile::tempdir().unwrap();
+        let store = crate::quota::store_path(home.path());
+        // one render at `now` of a session whose last response came at `at`
+        let show = |now: f64, at: f64, pct: u32, reset: u32| {
+            let p: Payload = serde_json::from_str(&format!(
+                r#"{{"cwd":"/nonexistent/x","prompt_cache":{{"ttl":"1h","expires_at":{}}},"rate_limits":{{"five_hour":{{"used_percentage":{pct},"resets_at":{reset}}}}}}}"#,
+                at + 3600.0
+            ))
+            .unwrap();
+            let env = Env {
+                now,
+                cache_dir: home.path().to_path_buf(),
+                columns: None,
+            };
+            let out = strip_ansi(&render(&p, &cfg, &env));
+            out.trim_start_matches(['5', 'h', ' ', '■'])
+                .split(" ⏰")
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        let old = |now| show(now, 1000.0, 90, 15000);
+        let new = |now| show(now, 2000.0, 7, 8000);
+        assert_eq!(old(1000.0), "90%");
+        assert_eq!(new(2000.0), "7%");
+        // the new account's window is over; the old account's is not, but its reading predates
+        // the switch
+        for now in [9000.0, 9060.0] {
+            assert_eq!((old(now), new(now)), ("--%".into(), "--%".into()));
+        }
+        // idle sessions leave the file alone
+        let before = std::fs::read_to_string(&store).unwrap();
+        old(9120.0);
+        assert_eq!(std::fs::read_to_string(&store).unwrap(), before);
+        // the next response counts, and the old account still cannot come back
+        assert_eq!(show(9200.0, 9200.0, 2, 14000), "2%");
+        assert_eq!(old(9260.0), "2%");
     }
 
     #[test]
