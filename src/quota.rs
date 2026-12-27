@@ -20,8 +20,8 @@ pub struct Reading {
     pub used_pct: f64,
     pub resets_at: f64,
     pub observed_at: f64,
-    /// When the percentage last dropped inside this window. Higher readings from before then
-    /// are out of date.
+    /// When a later response last lowered the percentage or moved the reset earlier (another
+    /// account). Readings from before then are out of date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lowered_at: Option<f64>,
 }
@@ -36,18 +36,31 @@ pub fn store_path(cache_dir: &Path) -> PathBuf {
     cache_dir.join("rate_latest.json")
 }
 
-fn live(r: &Reading, now: f64) -> bool {
-    r.resets_at > now - ROLLOVER_GRACE_S
+/// Whether a window that resets at `resets_at` is over, the grace period included.
+#[must_use]
+pub fn rolled_over(resets_at: f64, now: f64) -> bool {
+    resets_at <= now - ROLLOVER_GRACE_S
+}
+
+/// Whether `resets_at` lies further ahead than a window of `window_len` can reach (with a day to
+/// spare).
+#[must_use]
+pub fn too_far(resets_at: f64, now: f64, window_len: f64) -> bool {
+    resets_at > now + window_len + 86400.0
 }
 
 fn plausible(r: &Reading, now: f64, window_len: f64) -> bool {
-    live(r, now) && r.resets_at <= now + window_len + 86400.0
+    !rolled_over(r.resets_at, now) && !too_far(r.resets_at, now, window_len)
 }
 
 /// Merge rule for one window: drop anything rolled over or implausible; a later `resets_at`
-/// replaces; an earlier one is ignored. Within one window usage normally only grows, so the higher
-/// percentage wins, except that a clearly lower reading from a later API response replaces the
-/// stored one, and idle sessions still sending what they saw before that drop cannot undo it.
+/// replaces; an earlier one is ignored, unless it comes from a later API response and has not
+/// passed yet: one account's resets only move forward, so that is another account. Within one
+/// window usage normally only grows, so the higher percentage wins, except that a clearly lower
+/// reading from a later API response replaces the stored one. Idle sessions still sending what
+/// they saw before such a replacement cannot undo it, not even once the stored window is over:
+/// a rolled-over reading that carries `lowered_at` is therefore returned, for the store only,
+/// until a reading that is not out of date takes its place.
 ///
 /// `responded_at` is when the incoming reading's API response arrived; without it a reading can
 /// raise the percentage but never lower it.
@@ -58,30 +71,34 @@ pub fn merge(
     now: f64,
     window_len: f64,
 ) -> Option<Reading> {
-    let stored = stored.filter(|r| plausible(r, now, window_len));
-    let incoming = incoming.filter(|r| plausible(r, now, window_len));
+    // A marker from the future (the clock was stepped back) would block every reading.
+    let lowered_at = stored
+        .as_ref()
+        .and_then(|s| s.lowered_at)
+        .filter(|l| *l <= now);
+    let outdated = matches!((responded_at, lowered_at), (Some(t), Some(l)) if t < l);
+    let stored = stored
+        .filter(|s| {
+            plausible(s, now, window_len) || (lowered_at.is_some() && rolled_over(s.resets_at, now))
+        })
+        .map(|s| Reading { lowered_at, ..s });
+    let incoming = incoming.filter(|r| !outdated && plausible(r, now, window_len));
     match (stored, incoming) {
         (None, i) => i,
         (s, None) => s,
         (Some(s), Some(i)) => {
-            if i.resets_at > s.resets_at {
-                Some(i)
-            } else if i.resets_at < s.resets_at {
-                Some(s)
-            } else if responded_at.is_some_and(|t| t > s.observed_at)
-                && i.used_pct + MIN_DROP_PCT <= s.used_pct
-            {
+            let newer = responded_at.is_some_and(|t| t > s.observed_at);
+            let same_window = i.resets_at == s.resets_at;
+            let other_account = i.resets_at < s.resets_at && i.resets_at > now;
+            let dropped = same_window && i.used_pct + MIN_DROP_PCT <= s.used_pct;
+            let grown = same_window && i.used_pct > s.used_pct;
+            if newer && (other_account || dropped) {
                 Some(Reading {
                     lowered_at: responded_at,
                     ..i
                 })
-            } else if i.used_pct > s.used_pct
-                && !matches!((responded_at, s.lowered_at), (Some(t), Some(l)) if t < l)
-            {
-                Some(Reading {
-                    lowered_at: s.lowered_at,
-                    ..i
-                })
+            } else if i.resets_at > s.resets_at || grown {
+                Some(Reading { lowered_at, ..i })
             } else {
                 Some(s)
             }
@@ -106,7 +123,8 @@ fn save(path: &Path, store: &Store) {
     }
 }
 
-/// Merge this render's stdin readings into the shared file and return what to display.
+/// Merge this render's stdin readings into the shared file and return what to display: `None`
+/// for a window nothing current is known about.
 /// Writes only when the merged content differs from what was on disk (idle windows re-sending
 /// the same numbers never touch the file). Never fails: an unreadable/unwritable home just
 /// means "no shared store".
@@ -138,7 +156,8 @@ pub fn reconcile(
     if merged != on_disk {
         save(&path, &merged);
     }
-    (merged.five_hour, merged.seven_day)
+    let live = |r: &Reading| !rolled_over(r.resets_at, now);
+    (merged.five_hour.filter(live), merged.seven_day.filter(live))
 }
 
 #[cfg(test)]
@@ -230,6 +249,55 @@ mod tests {
         assert_eq!(step(&grown, 60.0, 500.0), grown);
         // a real rise after the drop counts
         assert_eq!(pct(&step(&grown, 60.0, 800.0)), 60.0);
+    }
+
+    #[test]
+    fn a_later_response_from_another_account_replaces_a_later_reset() {
+        let (now, len) = (1000.0, SEVEN_DAY_S);
+        let old = r(80.0, 9000.0, 500.0);
+        let step = |stored: &Option<Reading>, pct: f64, reset: f64, at: f64| {
+            merge(stored.clone(), r(pct, reset, at), Some(at), now, len)
+        };
+        let shown = |x: &Option<Reading>| x.as_ref().map(|r| (r.used_pct, r.resets_at));
+        // an older or undated response, or one for a window that is over, changes nothing
+        assert_eq!(step(&old, 10.0, 5000.0, 400.0), old);
+        assert_eq!(
+            merge(old.clone(), r(10.0, 5000.0, now), None, now, len),
+            old
+        );
+        assert_eq!(step(&old, 10.0, 990.0, 600.0), old);
+        // a later response does replace it
+        let new = step(&old, 10.0, 5000.0, 600.0);
+        assert_eq!(shown(&new), Some((10.0, 5000.0)));
+        // idle sessions of the old account cannot bring it back, also after the next window
+        assert_eq!(step(&new, 80.0, 9000.0, 500.0), new);
+        let next = step(&new, 1.0, 8000.0, 700.0);
+        assert_eq!(shown(&next), Some((1.0, 8000.0)));
+        assert_eq!(step(&next, 80.0, 9000.0, 500.0), next);
+        // a new response from the old account can
+        assert_eq!(
+            shown(&step(&next, 81.0, 9000.0, 800.0)),
+            Some((81.0, 9000.0))
+        );
+    }
+
+    #[test]
+    fn a_marker_from_the_future_blocks_nothing() {
+        // the clock was stepped back after the marker was stored
+        let stored = Some(Reading {
+            used_pct: 5.0,
+            resets_at: 900.0,
+            observed_at: 800.0,
+            lowered_at: Some(5000.0),
+        });
+        let got = merge(
+            stored,
+            r(9.0, 4000.0, 950.0),
+            Some(950.0),
+            1000.0,
+            FIVE_HOUR_S,
+        );
+        assert_eq!(got, r(9.0, 4000.0, 950.0));
     }
 
     #[test]

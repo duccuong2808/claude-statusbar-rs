@@ -47,7 +47,7 @@ transcript, and never runs git while drawing.
 - **Quota stays fresh across windows.** Claude Code updates a session's 5h/7d numbers only when
   that session calls the API. `csr` shares the freshest reading between all open windows through
   a small cache file, so an idle window does not show stale quota.
-- **Tested on macOS and Linux.** It has 100 unit and integration tests, including a
+- **Tested on macOS and Linux.** It has 104 unit and integration tests, including a
   byte-for-byte golden test against the Python original. The cache directory is RAM-backed on
   Linux (`$XDG_RUNTIME_DIR` or `/dev/shm`), so periodic writes never reach the SSD.
 
@@ -87,8 +87,10 @@ Read these before choosing `csr`.
   not tool calls, so the hook does not see them.
 - **Simpler numbers than the Python original.** The `→NN%` projection is a plain average pace
   with no smoothing. The prompt-cache countdown shows whole minutes (`❄ 4m`, `❄ <1m`), not
-  `4m23s`. The shared quota file assumes a single account. Context and cache come only from
-  Claude Code's stdin fields; there is no transcript fallback when a field is missing.
+  `4m23s`. The shared quota file holds one account:
+  after a switch it shows the old numbers until the new account's first response. Context and
+  cache come only from Claude Code's stdin fields; there is no transcript fallback when a field
+  is missing.
 - **Small project.** It has one maintainer. The benchmarks below come from one machine and
   version 0.1.0.
 
@@ -306,7 +308,9 @@ Using the same file with the Python tool:
   - A hung git is killed together with its process group after 5 s.
 - **Shared quota: `<cache dir>/rate_latest.json`.** The freshest 5h/7d reading seen by any
   window. The later reset wins; with the same reset, the higher percentage wins,
-  unless a later API response reports at least 3 points less (a plan change, say). `csr` dates a
+  unless a later API response reports at least 3 points less (a plan change, say). A later
+  response with an earlier reset also wins, since it comes from another account. A window that
+  has reset shows `--%` until the next response. `csr` dates a
   response by `prompt_cache.expires_at` minus `ttl`, so idle windows cannot bring the old number
   back.
 - **Narrow terminals.** Lines stay 4 columns short of `COLUMNS`, as Claude Code's docs advise.
