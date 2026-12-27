@@ -44,16 +44,18 @@ struct OauthAccount {
 
 const KEY: &[u8] = b"\"oauthAccount\"";
 const CHUNK: usize = 64 * 1024;
+/// The first read, from the very end: normally enough, and it keeps memory low.
+const TAIL: usize = 16 * 1024;
 
 /// Finds the `oauthAccount` object without parsing or holding the whole file, which grows with
 /// every project (hundreds of KiB). Read in chunks from the end, where the key usually is.
 fn read_account(path: &Path) -> Option<u64> {
     let file = File::open(path).ok()?;
     let finder = Finder::new(KEY);
-    let mut buf = vec![0u8; CHUNK];
+    let mut buf = vec![0u8; TAIL];
     let mut end = file.metadata().ok()?.len();
     loop {
-        let start = end.saturating_sub(CHUNK as u64);
+        let start = end.saturating_sub(buf.len() as u64);
         let chunk = &mut buf[..usize::try_from(end - start).ok()?];
         // Fails when the file shrank meanwhile: unknown for this render.
         file.read_exact_at(chunk, start).ok()?;
@@ -65,6 +67,7 @@ fn read_account(path: &Path) -> Option<u64> {
         }
         // Overlap, so a key cut in two by the chunk boundary is still found.
         end = start + KEY.len() as u64 - 1;
+        buf.resize(CHUNK, 0);
     }
 }
 
@@ -134,7 +137,10 @@ mod tests {
         let account = r#""oauthAccount":{"accountUuid":"a","organizationUuid":"o"}"#;
         let want = read(&format!("{{{account}}}"));
         assert!(want.is_some());
-        for after in (CHUNK - 80..CHUNK + 5).chain([0, 3 * CHUNK]) {
+        for after in (TAIL - 80..TAIL + 5)
+            .chain(TAIL + CHUNK - 100..TAIL + CHUNK + 5)
+            .chain([0, 3 * CHUNK])
+        {
             let json = format!(
                 r#"{{"p":"{}",{account},"q":"{}"}}"#,
                 "x".repeat(CHUNK / 2),

@@ -60,28 +60,30 @@ fn read_gitdir_pointer(dotgit_file: &Path) -> Option<String> {
 
 /// The directory that holds HEAD: `.git/` itself, or the target of a `.git` file.
 pub fn resolve_gitdir(start: &Path) -> Option<PathBuf> {
-    for c in ancestors(start) {
-        let dotgit = c.join(".git");
-        if dotgit.is_dir() {
-            return Some(dotgit);
-        }
-        if dotgit.is_file() {
-            let raw = read_gitdir_pointer(&dotgit)?;
-            let p = PathBuf::from(&raw);
-            let p = if p.is_absolute() {
-                p
-            } else {
-                c.join(p).canonicalize().ok()?
-            };
-            return if p.exists() { Some(p) } else { None };
-        }
+    gitdir_at(&resolve_toplevel(start)?)
+}
+
+/// `resolve_gitdir` for a directory known to hold the `.git`, without walking up to find it.
+pub fn gitdir_at(toplevel: &Path) -> Option<PathBuf> {
+    let dotgit = toplevel.join(".git");
+    if dotgit.is_dir() {
+        return Some(dotgit);
     }
-    None
+    let p = PathBuf::from(read_gitdir_pointer(&dotgit)?);
+    let p = if p.is_absolute() {
+        p
+    } else {
+        toplevel.join(p).canonicalize().ok()?
+    };
+    p.exists().then_some(p)
 }
 
 /// The checked-out branch (or detached sha); None when not in a git repo.
 pub fn read_head(start: &Path) -> Option<Head> {
-    let gitdir = resolve_gitdir(start)?;
+    head_in(&resolve_gitdir(start)?)
+}
+
+fn head_in(gitdir: &Path) -> Option<Head> {
     let text = fs::read_to_string(gitdir.join("HEAD")).ok()?;
     let text = text.trim();
     if let Some(r) = text.strip_prefix("ref:") {
@@ -120,7 +122,7 @@ pub fn resolve_toplevel(start: &Path) -> Option<PathBuf> {
 /// then looked up from the root itself, which finds the same gitdir without walking again.
 pub fn git_toplevel(start: &Path) -> Option<PathBuf> {
     let top = resolve_toplevel(start)?;
-    read_head(&top)?;
+    head_in(&gitdir_at(&top)?)?;
     Some(top)
 }
 
@@ -129,35 +131,34 @@ const WORKTREES_MARK: &str = "/.git/worktrees/";
 
 /// Some(..) when `start` sits inside a *linked* worktree (`.git` file → `<root>/.git/worktrees/<name>`).
 pub fn parse_worktree(start: &Path) -> Option<Worktree> {
-    for c in ancestors(start) {
-        let dotgit = c.join(".git");
-        if dotgit.is_dir() {
-            return None;
-        }
-        if dotgit.is_file() {
-            let raw = read_gitdir_pointer(&dotgit)?;
-            let norm = raw.replace('\\', "/");
-            let norm = norm.trim_end_matches('/');
-            let idx = norm.rfind(WORKTREES_MARK)?;
-            let root = norm[..idx].trim_end_matches('/');
-            let name = &norm[idx + WORKTREES_MARK.len()..];
-            if root.is_empty() || name.is_empty() || name.contains('/') {
-                return None;
-            }
-            let repo_name = root
-                .rsplit('/')
-                .next()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(root)
-                .to_string();
-            return Some(Worktree {
-                name: name.to_string(),
-                repo_name,
-                registry: Path::new(&raw).parent()?.to_path_buf(),
-            });
-        }
+    worktree_at(&resolve_toplevel(start)?)
+}
+
+fn worktree_at(toplevel: &Path) -> Option<Worktree> {
+    let dotgit = toplevel.join(".git");
+    if dotgit.is_dir() {
+        return None;
     }
-    None
+    let raw = read_gitdir_pointer(&dotgit)?;
+    let norm = raw.replace('\\', "/");
+    let norm = norm.trim_end_matches('/');
+    let idx = norm.rfind(WORKTREES_MARK)?;
+    let root = norm[..idx].trim_end_matches('/');
+    let name = &norm[idx + WORKTREES_MARK.len()..];
+    if root.is_empty() || name.is_empty() || name.contains('/') {
+        return None;
+    }
+    let repo_name = root
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(root)
+        .to_string();
+    Some(Worktree {
+        name: name.to_string(),
+        repo_name,
+        registry: Path::new(&raw).parent()?.to_path_buf(),
+    })
 }
 
 /// Entries of `.git/worktrees/` whose `gitdir` target still exists (pruned ghosts don't count).
@@ -281,13 +282,16 @@ pub fn branch_web_url(repo_url: Option<&str>, branch: Option<&str>) -> Option<St
 
 /// origin's URL (else the first other remote's) from the common `.git/config`, no git subprocess.
 pub fn read_web_url(start: &Path) -> Option<String> {
-    let gitdir = resolve_gitdir(start)?;
+    web_url_in(&resolve_gitdir(start)?)
+}
+
+fn web_url_in(gitdir: &Path) -> Option<String> {
     let common = match fs::read_to_string(gitdir.join("commondir")) {
         Ok(rel) => gitdir
             .join(rel.trim())
             .canonicalize()
-            .unwrap_or_else(|_| gitdir.clone()),
-        Err(_) => gitdir.clone(),
+            .unwrap_or_else(|_| gitdir.to_path_buf()),
+        Err(_) => gitdir.to_path_buf(),
     };
     let text = fs::read_to_string(common.join("config")).ok()?;
     let mut origin: Option<String> = None;
@@ -345,13 +349,17 @@ pub fn resolve_identity(p: &Payload) -> Identity {
         .unwrap_or_default();
     let start = PathBuf::from(current_dir.or(project_dir).unwrap_or(&cwd_env));
 
-    let head = read_head(&start);
-    let toplevel = git_toplevel(&start);
-    let wt = if head.is_some() {
-        parse_worktree(&start)
-    } else {
-        None
+    // One walk up from `start`; everything else is read from the directories it found.
+    let found = resolve_toplevel(&start).and_then(|top| {
+        let gitdir = gitdir_at(&top)?;
+        let head = head_in(&gitdir)?;
+        Some((top, gitdir, head))
+    });
+    let (toplevel, gitdir, head) = match found {
+        Some((t, g, h)) => (Some(t), Some(g), Some(h)),
+        None => (None, None, None),
     };
+    let wt = toplevel.as_deref().and_then(worktree_at);
     // Filesystem first, the stdin hint for the rare case the cwd is not on disk (identity.py).
     let stdin_worktree = non_empty(p.workspace.git_worktree.as_deref());
     let is_worktree = wt.is_some() || stdin_worktree.is_some();
@@ -377,11 +385,7 @@ pub fn resolve_identity(p: &Payload) -> Identity {
                 b
             }
         });
-    let web_url = if head.is_some() {
-        read_web_url(&start)
-    } else {
-        None
-    };
+    let web_url = gitdir.as_deref().and_then(web_url_in);
 
     let in_git = head.is_some();
     let detached = head.as_ref().is_some_and(|h| h.detached);
