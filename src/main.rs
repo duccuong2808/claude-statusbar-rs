@@ -156,6 +156,7 @@ fn render_stdin() {
             let env = Env {
                 now: now(),
                 cache_dir: csr::cachedir::resolve(&home),
+                login: csr::account::current(&home),
                 columns: columns(&p),
             };
             render(&p, &cfg, &env)

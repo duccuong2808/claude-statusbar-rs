@@ -30,10 +30,92 @@ pub struct Reading {
 pub struct Store {
     pub five_hour: Option<Reading>,
     pub seven_day: Option<Reading>,
+    /// Hash of the account the readings belong to; `None` until one was seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch: Option<Switch>,
 }
 
-pub fn store_path(cache_dir: &Path) -> PathBuf {
-    cache_dir.join("rate_latest.json")
+/// The last change of account, kept to recognize what idle sessions still send from before it.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+pub struct Switch {
+    /// The old account is known to have been in use until here.
+    pub before: f64,
+    /// The first render that saw the new account.
+    pub at: f64,
+    /// When the old account's windows reset.
+    pub five_hour: Option<f64>,
+    pub seven_day: Option<f64>,
+}
+
+impl Switch {
+    /// Whether a session's readings are from before the switch. Those from between `before` and
+    /// `at`, or without a date, are when they name the same resets as the old account.
+    fn predates(
+        &self,
+        responded_at: Option<f64>,
+        five: Option<&Reading>,
+        seven: Option<&Reading>,
+        now: f64,
+    ) -> bool {
+        match responded_at {
+            Some(t) if t > self.at => return false,
+            Some(t) if t <= self.before => return true,
+            _ => {}
+        }
+        let same = |r: Option<&Reading>, old: Option<f64>| {
+            let r = r.filter(|r| !rolled_over(r.resets_at, now))?;
+            Some(r.resets_at == old?)
+        };
+        match (same(five, self.five_hour), same(seven, self.seven_day)) {
+            (None, None) => false,
+            (a, b) => a != Some(false) && b != Some(false),
+        }
+    }
+}
+
+/// The shared file. A `$CLAUDE_CONFIG_DIR` (its hash) has a login of its own, so a file of its
+/// own too: two directories signed in to different accounts would undo each other's readings.
+pub fn store_path(cache_dir: &Path, config_dir: Option<u64>) -> PathBuf {
+    cache_dir.join(match config_dir {
+        None => "rate_latest.json".to_string(),
+        Some(h) => format!("rate_latest-{h:016x}.json"),
+    })
+}
+
+/// Takes note of the account now signed in. When it is not the one the readings belong to, they
+/// are dropped. An unknown account changes nothing.
+fn sign_in(mut store: Store, account: Option<u64>, now: f64) -> Store {
+    // A switch in the future (the clock was stepped back) would hide every reading.
+    store.switch = store.switch.filter(|s| s.at <= now);
+    let Some(account) = account else { return store };
+    match store.account {
+        Some(a) if a != account => {
+            let observed = [&store.five_hour, &store.seven_day]
+                .into_iter()
+                .flatten()
+                .map(|r| r.observed_at);
+            let before = observed
+                .chain(store.switch.map(|s| s.at))
+                .filter(|t| *t <= now)
+                .fold(0.0, f64::max);
+            Store {
+                account: Some(account),
+                switch: Some(Switch {
+                    before,
+                    at: now,
+                    five_hour: store.five_hour.map(|r| r.resets_at),
+                    seven_day: store.seven_day.map(|r| r.resets_at),
+                }),
+                ..Store::default()
+            }
+        }
+        _ => Store {
+            account: Some(account),
+            ..store
+        },
+    }
 }
 
 /// Whether a window that resets at `resets_at` is over, the grace period included.
@@ -123,38 +205,32 @@ fn save(path: &Path, store: &Store) {
     }
 }
 
-/// Merge this render's stdin readings into the shared file and return what to display: `None`
-/// for a window nothing current is known about.
+/// Merge this render's stdin readings into the shared file at `path` and return what to display:
+/// `None` for a window nothing current is known about. `account` is the one signed in now.
 /// Writes only when the merged content differs from what was on disk (idle windows re-sending
 /// the same numbers never touch the file). Never fails: an unreadable/unwritable home just
 /// means "no shared store".
 pub fn reconcile(
-    cache_dir: &Path,
+    path: &Path,
+    account: Option<u64>,
     now: f64,
     responded_at: Option<f64>,
     five: Option<Reading>,
     seven: Option<Reading>,
 ) -> (Option<Reading>, Option<Reading>) {
-    let path = store_path(cache_dir);
-    let on_disk = load(&path);
+    let on_disk = load(path);
+    let store = sign_in(on_disk.clone(), account, now);
+    let (five, seven) = match &store.switch {
+        Some(s) if s.predates(responded_at, five.as_ref(), seven.as_ref(), now) => (None, None),
+        _ => (five, seven),
+    };
     let merged = Store {
-        five_hour: merge(
-            on_disk.five_hour.clone(),
-            five,
-            responded_at,
-            now,
-            FIVE_HOUR_S,
-        ),
-        seven_day: merge(
-            on_disk.seven_day.clone(),
-            seven,
-            responded_at,
-            now,
-            SEVEN_DAY_S,
-        ),
+        five_hour: merge(store.five_hour, five, responded_at, now, FIVE_HOUR_S),
+        seven_day: merge(store.seven_day, seven, responded_at, now, SEVEN_DAY_S),
+        ..store
     };
     if merged != on_disk {
-        save(&path, &merged);
+        save(path, &merged);
     }
     let live = |r: &Reading| !rolled_over(r.resets_at, now);
     (merged.five_hour.filter(live), merged.seven_day.filter(live))
@@ -301,6 +377,44 @@ mod tests {
     }
 
     #[test]
+    fn a_response_from_just_before_the_switch_was_noticed_is_told_apart_by_its_resets() {
+        let home = tempfile::tempdir().unwrap();
+        let path = store_path(home.path(), None);
+        let run = |account, now: f64, at: f64, five, seven| {
+            let (f, s) = reconcile(
+                &path,
+                Some(account),
+                now,
+                Some(at),
+                r(5.0, five, at),
+                r(6.0, seven, at),
+            );
+            (f.is_some(), s.is_some())
+        };
+        assert_eq!(run(1, 1000.0, 1000.0, 9000.0, 90000.0), (true, true));
+        // the same numbers again at 1050 are not written, so the store does not know about them
+        assert_eq!(run(1, 1050.0, 1050.0, 9000.0, 90000.0), (true, true));
+        assert_eq!(run(2, 1100.0, 1050.0, 9000.0, 90000.0), (false, false));
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(run(2, 1160.0, 1050.0, 9000.0, 90000.0), (false, false));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        // the new account answered at 1090, before any render had seen it; one reset coincides
+        assert_eq!(run(2, 1170.0, 1090.0, 9000.0, 80000.0), (true, true));
+        // back again: neither account's old numbers show until a new response
+        assert_eq!(run(1, 1200.0, 1090.0, 9000.0, 80000.0), (false, false));
+        assert_eq!(run(1, 1210.0, 1050.0, 9000.0, 90000.0), (false, false));
+        assert_eq!(run(1, 1220.0, 1220.0, 9000.0, 90000.0), (true, true));
+    }
+
+    #[test]
+    fn config_directories_have_files_of_their_own() {
+        let dir = Path::new("/c");
+        let paths = [None, Some(1), Some(2)].map(|h| store_path(dir, h));
+        assert_eq!(paths[0], Path::new("/c/rate_latest.json"));
+        assert!(paths[1] != paths[0] && paths[1] != paths[2]);
+    }
+
+    #[test]
     fn reads_a_store_written_by_0_1_0() {
         let s: Store = serde_json::from_str(
             r#"{"five_hour":{"used_pct":1.0,"resets_at":5000.0,"observed_at":900.0},"seven_day":null}"#,
@@ -312,13 +426,16 @@ mod tests {
     #[test]
     fn reconcile_round_trips_through_the_file_and_writes_only_on_change() {
         let home = tempfile::tempdir().unwrap();
+        let reconcile = |dir: &Path, now, at, five, seven| {
+            super::reconcile(&store_path(dir, None), None, now, at, five, seven)
+        };
         let now = 1793060340.0;
         let five = r(1.0, 1793077200.0, now);
         let seven = r(16.0, 1793304000.0, now);
         // first render writes the store
         let (m5, m7) = reconcile(home.path(), now, None, five.clone(), seven.clone());
         assert_eq!((m5, m7), (five.clone(), seven.clone()));
-        let path = store_path(home.path());
+        let path = store_path(home.path(), None);
         let first = std::fs::read_to_string(&path).unwrap();
         // an idle window re-sending an older, lower reading gets the shared (higher) value back
         // and does not rewrite the file

@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use crate::account::Login;
 use crate::config::Config;
 use crate::format::{
     cache_remaining, countdown_emoji, format_duration_short, format_lines, format_tokens,
@@ -13,7 +14,7 @@ use crate::identity::{resolve_identity, Identity};
 use crate::line1::{render_line1, Bars, CacheStats, Line1Input};
 use crate::line2::{render_line2, Line2Input};
 use crate::payload::{Payload, PromptCache, Window};
-use crate::quota::{reconcile, too_far, Reading};
+use crate::quota::{reconcile, store_path, too_far, Reading};
 use crate::width::{clip_lines, visible_width};
 
 /// Both lines drawn with made-up values that use every colour of `cfg.theme` (a warm and a
@@ -66,11 +67,12 @@ pub fn theme_preview(cfg: &Config) -> String {
     format!("{line1}\n{line2}")
 }
 
-/// The process-level inputs to a render: clock, cache location and terminal width.
+/// The process-level inputs to a render: clock, cache location, login and terminal width.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Env {
     pub now: f64,
     pub cache_dir: PathBuf,
+    pub login: Login,
     pub columns: Option<usize>,
 }
 
@@ -150,7 +152,8 @@ fn quotas(p: &Payload, env: &Env) -> (Quota, Quota) {
         .filter(|t| *t <= env.now);
     let observed_at = responded_at.unwrap_or(env.now);
     let (m5, m7) = reconcile(
-        &env.cache_dir,
+        &store_path(&env.cache_dir, env.login.config_dir),
+        env.login.account,
         env.now,
         responded_at,
         reading(in5, observed_at),
@@ -424,6 +427,7 @@ mod tests {
         let env = Env {
             now: 1000.0,
             cache_dir: home.path().to_path_buf(),
+            login: Login::default(),
             columns: None,
         };
         let out = render(&p, &cfg, &env);
@@ -453,6 +457,7 @@ mod tests {
         let env = |columns: Option<usize>| Env {
             now,
             cache_dir: home.path().to_path_buf(),
+            login: Login::default(),
             columns,
         };
         let full = strip_ansi(&render(&p, &cfg, &env(None)));
@@ -485,6 +490,7 @@ mod tests {
             let env = Env {
                 now: 1793060340.0479221, // golden-orbit.now as f64
                 cache_dir: home.path().to_path_buf(),
+                login: Login::default(),
                 columns: Some(columns),
             };
             strip_ansi(&render(&p, &cfg, &env))
@@ -512,6 +518,7 @@ mod tests {
         let env = |columns: Option<usize>| Env {
             now: 1793060340.0479221, // golden-orbit.now as f64
             cache_dir: home.path().to_path_buf(),
+            login: Login::default(),
             columns,
         };
         let graphite = crate::config::Config {
@@ -550,6 +557,7 @@ mod tests {
             let env = Env {
                 now: 1000.0,
                 cache_dir: home.path().to_path_buf(),
+                login: Login::default(),
                 columns,
             };
             strip_ansi(&render(&p, cfg, &env))
@@ -596,6 +604,7 @@ mod tests {
         let env = Env {
             now: 1000.0,
             cache_dir: home.path().to_path_buf(),
+            login: Login::default(),
             columns: None,
         };
         let first_line = |cfg: &crate::config::Config, json: &str| {
@@ -645,6 +654,7 @@ mod tests {
             &Env {
                 now,
                 cache_dir: home.path().to_path_buf(),
+                login: Login::default(),
                 columns: None,
             },
         );
@@ -657,6 +667,7 @@ mod tests {
             &Env {
                 now: now + 2.0,
                 cache_dir: home.path().to_path_buf(),
+                login: Login::default(),
                 columns: None,
             },
         ));
@@ -684,6 +695,7 @@ mod tests {
                 &Env {
                     now: 1000.0,
                     cache_dir: home.path().to_path_buf(),
+                    login: Login::default(),
                     columns: None,
                 },
             ));
@@ -701,6 +713,7 @@ mod tests {
             &Env {
                 now: 1000.0,
                 cache_dir: home.path().to_path_buf(),
+                login: Login::default(),
                 columns: None,
             },
         ));
@@ -714,6 +727,7 @@ mod tests {
         let env = Env {
             now: 1000.0,
             cache_dir: home.path().to_path_buf(),
+            login: Login::default(),
             columns: None,
         };
         let p: crate::payload::Payload = serde_json::from_str(
@@ -752,6 +766,7 @@ mod tests {
             let env = Env {
                 now,
                 cache_dir: home.path().to_path_buf(),
+                login: Login::default(),
                 columns: None,
             };
             strip_ansi(&render(&p, &cfg, &env))
@@ -773,7 +788,7 @@ mod tests {
             ..Default::default()
         };
         let home = tempfile::tempdir().unwrap();
-        let store = crate::quota::store_path(home.path());
+        let store = store_path(home.path(), None);
         // one render at `now` of a session whose last response came at `at`
         let show = |now: f64, at: f64, pct: u32, reset: u32| {
             let p: Payload = serde_json::from_str(&format!(
@@ -784,6 +799,7 @@ mod tests {
             let env = Env {
                 now,
                 cache_dir: home.path().to_path_buf(),
+                login: Login::default(),
                 columns: None,
             };
             let out = strip_ansi(&render(&p, &cfg, &env));
@@ -812,12 +828,63 @@ mod tests {
     }
 
     #[test]
+    fn a_new_login_hides_the_old_accounts_quota_at_once() {
+        let cfg = Config {
+            show_project_branch: false,
+            show_weekly: false,
+            ..Default::default()
+        };
+        let home = tempfile::tempdir().unwrap();
+        // one render at `now`, signed in to `account`, of a session whose last response came at
+        // `at` (None: stdin does not date it)
+        let show = |account, now: f64, at: Option<f64>, limits: &str| {
+            let cache = at.map_or_else(String::new, |t| {
+                format!(r#""ttl":"1h","expires_at":{}"#, t + 3600.0)
+            });
+            let p: Payload = serde_json::from_str(&format!(
+                r#"{{"cwd":"/nonexistent/x","prompt_cache":{{{cache}}},"rate_limits":{{{limits}}}}}"#
+            ))
+            .unwrap();
+            let env = Env {
+                now,
+                cache_dir: home.path().to_path_buf(),
+                login: Login {
+                    config_dir: None,
+                    account,
+                },
+                columns: None,
+            };
+            let out = strip_ansi(&render(&p, &cfg, &env));
+            out.trim_start_matches(['5', 'h', ' ', '■'])
+                .split(" ⏰")
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        let (a, b) = (Some(1), Some(2));
+        let old = r#""five_hour":{"used_percentage":90,"resets_at":15000}"#;
+        let new = r#""five_hour":{"used_percentage":7,"resets_at":18000}"#;
+        assert_eq!(show(a, 1000.0, Some(1000.0), old), "90%");
+        // signed in to B: gone from the first render on, dated or not, in every session
+        assert_eq!(show(b, 1100.0, Some(1000.0), old), "--%");
+        assert_eq!(show(b, 1160.0, None, old), "--%");
+        assert_eq!(show(b, 1170.0, None, ""), "--%");
+        // an unreadable state file changes nothing
+        assert_eq!(show(None, 1180.0, Some(1000.0), old), "--%");
+        // B's first response shows, and the old sessions follow it
+        assert_eq!(show(b, 1200.0, Some(1200.0), new), "7%");
+        assert_eq!(show(b, 1260.0, Some(1000.0), old), "7%");
+        assert_eq!(show(b, 1270.0, None, old), "7%");
+    }
+
+    #[test]
     fn model_fallback_matches_get_current_model() {
         let cfg = crate::config::Config::default();
         let home = tempfile::tempdir().unwrap();
         let env = Env {
             now: 1000.0,
             cache_dir: home.path().to_path_buf(),
+            login: Login::default(),
             columns: None,
         };
         let model_of = |json: &str| {
@@ -863,6 +930,7 @@ mod tests {
         let env = Env {
             now: 1000.0,
             cache_dir: home.path().to_path_buf(),
+            login: Login::default(),
             columns: None,
         };
         let first_line = |json: &str| {
